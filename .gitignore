@@ -1,0 +1,66 @@
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Working directories & caches
+work/
+dist/
+build/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+
+# Saves
+*.sav
+saves/
+SaveGames/
+
+# Logs and crash reports
+*.log
+crash-report.txt
+*.dmp
+
+# Runtime IPC and local config
+native-menu/bridge/runtime/
+command.json
+command.tmp
+state.json
+state.lua
+kaffeins_config.json
+observation.json*
+pose.json*
+motion.txt*
+replica.lua*
+*.tmp
+
+# Generated packages, native binaries, and large intermediate exports
+*.zip
+*.rar
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.pak
+!native-menu/steam/KaffeinsSteam_P.pak
+!native-menu/steam/KaffeinsEmotes_P.pak
+
+# Blender backups & large raw FBX intermediates
+*.blend1
+*.blend2
+emotes/fbx/*.fbx

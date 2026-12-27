@@ -1,0 +1,92 @@
+KAFFEINS PATCHES | STEAM MATCHMAKING PLAYTEST
+Windows x64, Hello Neighbor Steam build 4340169. Both players need the
+same ZIP, their own copy of the game and separate online Steam accounts.
+This tests live co-op. Players run local copies of the world. The host
+shares player positions, the Neighbor's position, selected puzzle states,
+item ownership and map changes. Use a disposable save. Cutscenes, puzzles,
+Neighbor catches and checkout can diverge. This build can still crash.
+Back up your saves before testing. Play only with people you trust.
+
+PERSONAL RECOVERY
+Open Esc > Settings > Force Death > Simulate a Catch. Pressing F6 in
+pause Settings requests the same recovery immediately. Wait for cutscenes
+to finish first. In co-op the host processes the request for your pawn.
+
+EMOTES
+Press B while standing still. Use Left or Right to choose Billy Bounce
+or She Buggin, then B or Enter to play. Move to stop.
+Esc closes the wheel and may also open the game's pause menu.
+Other updated players see your avatar dance. Music fades from full
+volume at 300 Unreal units to silence at 1,500.
+Your dance takes priority, followed by the nearest dancing teammate.
+
+SETUP
+1. Close the game. In Steam, right-click Hello Neighbor and choose
+   Manage > Browse local files. The folder should contain HelloNeighbor.exe.
+2. Start from a clean game without HN1MP or another menu/driver override.
+   If HelloNeighbor\Binaries\Win64 already has dwmapi.dll or ue4ss, back
+   them up outside the game first. Keep unrelated mods separate.
+3. Extract the ZIP. Copy the included HelloNeighbor folder into the folder
+   containing HelloNeighbor.exe, merging folders. Check that the files include
+   HelloNeighbor\Content\Paks\KaffeinsSteam_P.pak,
+   HelloNeighbor\Content\Paks\KaffeinsEmotes_P.pak and
+   HelloNeighbor\Binaries\Win64\ue4ss\Mods\KaffeinsTitleMenu\enabled.txt.
+   No Mod Kit, Python setup, installer or LAN lobby server is needed.
+4. Launch through Steam. Open Kaffeins Patches > Multiplayer >
+   Play Online via Steam > Steam Matchmaking.
+
+HOST
+Select HOST STEAM LOBBY, name the room, pick the act and capacity, and
+choose Open, Password Only, or Steam Friends Only. For Password Only,
+enter a room password before creating the lobby. To send a Steam invite,
+open INVITE FRIENDS in the lobby and select a friend. Choose START ACT
+when ready. Guests can enter once the host has loaded the world.
+
+GUEST
+Use FIND STEAM LOBBIES or open a Steam invitation and select OPEN STEAM
+INVITATION in the matchmaking screen. Enter the room password if required,
+then select JOIN ACT. Friends Only requires a current friendship with the
+host. Confirm both players can see each other move.
+Loading a map alone is not proof of multiplayer. If it fails, check both
+accounts are online and both copies match, restart through Steam and retry.
+No need to expose port 8765 or change your router. Networks blocking Steam
+can prevent play. The game and Steam may log identifiers. Keep logs private.
+
+CO-OP CHECK
+After both intros finish, walk past each other. Have one player take a
+key, check that it disappears for the other player, then drop it and
+trade places. Let the host start story transitions. Wait for everyone's
+cutscene to finish before proceeding. Check the same items appear in
+the cart on both screens. Keep saves backed up on both PCs.
+
+For an open session without a Steam lobby, choose HOST OPEN CO-OP on
+the Steam Direct page. Share YOUR ID privately. Guests enter it under
+HOST ID, press Enter, then JOIN CO-OP. Anyone with the ID can try to join.
+The LAN browser uses the earlier native connection path.
+
+FRIENDLY THROWS
+Have a teammate hold an item in an open area. A hard throw with a synced
+prop, such as a box or bucket, should briefly knock them over and drop
+their held item. They should be able to move again and pick it back up.
+Try from both host and guest. A slow drop or a miss should do nothing.
+
+SAVE THE LOGS
+Logging is automatic. After the playtest, copy each PC's kaffeins-patches.log
+from HelloNeighbor\Binaries\Win64\ue4ss\Mods\KaffeinsTitleMenu before running
+the remover. Name the copies host_kaffeins.log and guest_kaffeins.log.
+Keep both copies from the same run. The [SYNC] lines share a trace_id for
+matching the host's revisions to the guest's readbacks and debugging failures.
+
+REMOVE
+Close the game and wait five seconds. In Steam, open Browse local files,
+then open the HelloNeighbor folder and double-click Remove Kaffeins Patches.cmd.
+Run the installed copy, not the one in your downloads. Type YES to remove
+the mod including its settings, logs, Python runtime and Steam PAK.
+If asked about UE4SS, type YES only if this ZIP supplied it. Shared or
+changed loaders are kept. Restore any backups you made. If you enabled
+the startup patch, undo it in the menu before uninstalling.
+
+Manual fallback: remove Content\Paks\KaffeinsSteam_P.pak,
+Content\Paks\KaffeinsEmotes_P.pak, the entire
+Binaries\Win64\ue4ss\Mods\KaffeinsTitleMenu folder and the removal CMD.
+No individual Python files need to be removed.

@@ -1,0 +1,37 @@
+-- Run with a Lua 5.3+ interpreter from the project root.
+local Model = dofile("native-menu/model/menu.lua")
+
+local function equal(actual, expected)
+    assert(actual == expected, "expected " .. tostring(expected) .. ", got " .. tostring(actual))
+end
+
+local menu = Model.new({ multiplayer_toggle = "Steam sessions are unavailable." })
+equal(menu:dispatch("back"), nil)
+equal(menu:view().page, nil)
+equal(menu:dispatch("open").target, "multiplayer")
+equal(menu:dispatch("open"), nil)
+equal(menu:view().title, "Kaffeins Patches")
+equal(menu:dispatch("previous").target, "back")
+equal(menu:dispatch("next").target, "multiplayer")
+equal(menu:dispatch("focus", "invalid"), nil)
+equal(menu:dispatch("activate").target, "multiplayer_toggle")
+equal(menu:view().page, "multiplayer")
+equal(menu:view().rows[1].reason, "Steam sessions are unavailable.")
+equal(menu:dispatch("activate", "multiplayer_toggle"), nil)
+equal(menu:dispatch("activate", "host_lobby"), nil)
+equal(menu:dispatch("back").target, "multiplayer")
+equal(menu:dispatch("activate", "stability_fixes").target, "stability_fixes_toggle")
+
+menu:set_capabilities({ stability_fixes_toggle = true }, {})
+equal(menu:dispatch("activate").desired, true)
+equal(menu:view().rows[1].checked, false)
+menu:set_capabilities({ stability_fixes_toggle = true }, { stability_fixes_toggle = true })
+equal(menu:view().rows[1].checked, true)
+equal(menu:dispatch("activate").desired, false)
+equal(menu:dispatch("back").target, "stability_fixes")
+equal(menu:dispatch("activate", "back").target, "kaffeins_patches")
+equal(menu:view().page, nil)
+equal(#menu:view().rows, 0)
+equal(menu:dispatch("activate"), nil)
+
+print("Native menu model checks passed.")
