@@ -71,7 +71,7 @@ LOGGED_ACTIONS = {
     "refresh_lobbies", "shotgun_hit",
     "remove_startup_patch", "reset_defaults", "run_diagnostics", "set_host_text", "set_slider",
     "start_match", "toggle_feature", "toggle_modifier", "toggle_ready",
-    "steam_host", "steam_join", "steam_failed", "coop_host", "coop_join", "coop_stop",
+    "steam_host", "steam_join", "steam_failed", "coop_host", "coop_join", "coop_stop", "coop_title",
     "steam_match_open", "steam_match_refresh", "steam_match_host", "steam_match_join",
     "steam_match_leave", "steam_match_friends", "steam_match_invite", "steam_match_play",
     "steam_match_access", "steam_match_password", "steam_match_invite_received",
@@ -416,6 +416,33 @@ def active_steam_id() -> str:
 def valid_steam_id(value: str) -> bool:
     return (len(value) == 17 and value.isascii() and value.isdecimal()
             and STEAM_INDIVIDUAL < int(value) < STEAM_INDIVIDUAL + 2**32)
+
+
+class _WinTimerResolution:
+    """Enable 1 ms Windows timer resolution only while a co-op session is active."""
+
+    def __init__(self, period_ms: int = 1) -> None:
+        self._period_ms = period_ms
+        self._active = False
+
+    def set_active(self, active: bool) -> None:
+        want = bool(active)
+        if want == self._active or os.name != "nt":
+            return
+        try:
+            winmm = ctypes.windll.winmm
+            if want:
+                if winmm.timeBeginPeriod(self._period_ms) == 0:
+                    self._active = True
+            else:
+                winmm.timeEndPeriod(self._period_ms)
+                self._active = False
+        except Exception:
+            if not want:
+                self._active = False
+
+    def release(self) -> None:
+        self.set_active(False)
 
 
 def _open_clipboard_with_retry(user32: Any, attempts: int = 5) -> bool:
@@ -942,6 +969,55 @@ class EmoteAudio:
         self.select(slot, gain)
 
 
+class CampaignSlots:
+    """Keep campaign autosaves out of a disposable co-op world.
+
+    Existing slots are opened read-only, with no sharing. Only brand-new
+    placeholders get delete-on-close. Windows releases both on process exit.
+    """
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.handles = []
+        self.token = ""
+
+    def protect(self, token: str) -> None:
+        if self.handles:
+            self.token = token
+            return
+        from ctypes import wintypes as wt
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+        create.restype = wt.HANDLE
+        self._close = kernel.CloseHandle
+        self._close.argtypes = [wt.HANDLE]
+        self._close.restype = wt.BOOL
+        self.directory.mkdir(parents=True, exist_ok=True)
+        invalid = ctypes.c_void_p(-1).value
+        try:
+            for index in (1, 2, 3):
+                path = str(self.directory / f"slot{index}.sav")
+                handle = create(path, 0x80000000, 0, None, 3, 0x80, None)  # OPEN_EXISTING
+                if handle == invalid and ctypes.get_last_error() == 2:
+                    # CREATE_NEW cannot replace a save created in the meantime.
+                    handle = create(path, 0x80010000, 0, None, 1, 0x04000100, None)
+                if handle == invalid:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.handles.append(handle)
+            self.token = token
+            LOGGER.info("Co-op campaign slots protected")
+        except OSError:
+            self.release()
+            raise
+
+    def release(self) -> None:
+        if self.handles:
+            while self.handles:
+                self._close(self.handles.pop())
+            self.token = ""
+            LOGGER.info("Campaign slots released")
+
+
 class NativeMenuBridge:
     def __init__(
         self,
@@ -952,6 +1028,7 @@ class NativeMenuBridge:
         port: int = lobby_server.DEFAULT_PORT,
     ) -> None:
         self.runtime_dir = runtime_dir
+        self.campaign_slots = None
         self.emote_audio = EmoteAudio(runtime_dir)
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         for stale in self.runtime_dir.glob("steam-password-*-*.tmp"):
@@ -1007,6 +1084,7 @@ class NativeMenuBridge:
         self._embedded_server: lobby_server.LobbyHttpServer | None = None
         self._server_thread: threading.Thread | None = None
         self._last_poll = 0.0
+        self._state_failures = {}
 
     def _load_config(self) -> dict[str, Any]:
         merged = json.loads(json.dumps(DEFAULT_CONFIG))
@@ -1547,13 +1625,19 @@ class NativeMenuBridge:
                     reason = "host_left"
                 elif "kicked" in exc_text:
                     reason = "kicked"
-            log_failure("coop_tick", exc)
+            if getattr(session, "host", "") and reason == "admit_revoked":
+                reason = "host_left"
+            if reason in ("host_left", "kicked"):
+                LOGGER.info("Co-op ended reason=%s", reason)
+            else:
+                log_failure("coop_tick", exc)
             if reason == "host_left":
                 self.stop_coop("Host left the game. Returned to menu.", reason="host_left")
             elif reason == "kicked":
                 self.stop_coop("You were kicked by the host.", reason="kicked")
             else:
-                self.stop_coop("Co-op connection lost. Return to the title and retry.", reason=reason)
+                self.stop_coop("Co-op connection lost. Returning to the menu.",
+                               reason=reason or ("connection_lost" if getattr(session, "host", "") else ""))
             self.publish_state()
             return
         goodbye_reason = str(getattr(session, "disconnect_reason", "") or getattr(session, "goodbye_reason", "") or "")
@@ -1574,6 +1658,12 @@ class NativeMenuBridge:
                 self.steam_match.status = "The act is ready for authorized Steam guests."
         if self._project_coop_barrier():
             self.publish_state()
+        pop_sfx = getattr(session, "pop_sfx", None)
+        if callable(pop_sfx):
+            sfx_items = pop_sfx()
+            if isinstance(sfx_items, (list, tuple)):
+                for sfx_name in sfx_items:
+                    self._play_weapon_sfx(str(sfx_name))
         if session.host and session.view and not session.sent_map:
             if session.view["players"][session.host]["cut"]:
                 return
@@ -1586,6 +1676,21 @@ class NativeMenuBridge:
             if self.steam_coop:
                 self.steam_match.status = self.status_message
             self.publish_state()
+
+    def _play_weapon_sfx(self, name: str = "pump_shotgun") -> bool:
+        if name not in ("pump_shotgun",):
+            return False
+        wav_path = SCRIPT_DIR / "weapons" / f"{name}.wav"
+        if wav_path.is_file() and os.name == "nt":
+            try:
+                import winsound
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                return True
+            except Exception as exc:
+                LOGGER.warning("Shotgun audio playback failed name=%s error=%s", name, exc)
+                return False
+        LOGGER.warning("Weapon audio unavailable path=%s", wav_path)
+        return False
 
     def handle_command(self, action: str, payload: dict[str, Any]) -> None:
         if action == "toggle_feature":
@@ -1721,6 +1826,10 @@ class NativeMenuBridge:
         elif action == "coop_stop":
             self.stop_coop("Co-op stopped.")
 
+        elif action == "coop_title":
+            if self.campaign_slots and payload.get("token") == self.campaign_slots.token:
+                self.campaign_slots.release()
+
         elif action == "coop_clear_notice":
             self._clear_coop_notice()
 
@@ -1831,6 +1940,8 @@ class NativeMenuBridge:
             LOGGER.warning("Steam travel failed had_coop=%s had_lobby=%s",
                            bool(self.coop), bool(self.steam_match and self.steam_match.lobby))
             self.launch_command = None
+            if self.campaign_slots:
+                self.campaign_slots.release()
             if self.coop:
                 self.stop_coop("Steam co-op travel failed. Check Steam and retry.")
             if self.steam_match and self.steam_match.lobby:
@@ -1838,26 +1949,31 @@ class NativeMenuBridge:
             self.status_message = "Steam travel failed. Check Steam and the mod installation, then retry."
 
         elif action == "play_shotgun_sound":
-            wav_path = SCRIPT_DIR / "weapons" / "pump_shotgun.wav"
-            if wav_path.is_file() and os.name == "nt":
-                try:
-                    import winsound
-                    winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
-                    LOGGER.info("Played pump_shotgun.wav shells_left=%s", payload.get("shells_left"))
-                except Exception as exc:
-                    LOGGER.warning("Shotgun audio playback failed: %s", exc)
-            else:
-                LOGGER.warning("Shotgun audio missing path=%s", wav_path)
+            if self._play_weapon_sfx("pump_shotgun"):
+                LOGGER.info("Played pump_shotgun.wav shells_left=%s", payload.get("shells_left"))
+            if self.coop is not None and hasattr(self.coop, "broadcast_sfx"):
+                self.coop.broadcast_sfx("pump_shotgun")
 
         elif action == "shotgun_hit":
+            target_kind = payload.get("target_kind")
+            target_id = str(payload.get("target_id") or "").strip()
             LOGGER.info(
-                "Shotgun hit target_kind=%s damage=%s target=%s fx=%s fy=%s",
-                payload.get("target_kind"),
+                "Shotgun hit target_kind=%s damage=%s has_target_id=%s fx=%s fy=%s",
+                target_kind,
                 payload.get("damage"),
-                payload.get("target_name"),
+                bool(target_id),
                 payload.get("fx"),
                 payload.get("fy"),
             )
+            if target_kind == "player" and self.coop is not None and target_id:
+                kill_fn = getattr(self.coop, "shotgun_kill", None)
+                if callable(kill_fn):
+                    ok, msg = self._unpack_coop_result(
+                        kill_fn(target_id),
+                        "Shotgun elimination applied.",
+                        "Shotgun elimination rejected.",
+                    )
+                    LOGGER.info("shotgun_kill ok=%s msg=%s", ok, _scrub_log_ids(msg))
 
         elif action == "copy_steam_id":
             sid = active_steam_id()
@@ -2243,6 +2359,12 @@ class NativeMenuBridge:
     def build_state(self) -> dict[str, Any]:
         if self.launch_command and self.launch_command.get("expires", float("inf")) <= time.time():
             self.launch_command = None
+        if self.campaign_slots and self.launch_command and self.launch_command.get("transport") == "coop":
+            try:
+                self.campaign_slots.protect(self.launch_command["token"])
+            except OSError as exc:
+                LOGGER.warning("Could not isolate campaign slots: %s", exc)
+                self.stop_coop("Save slot busy. Close other game instances and retry.")
         session_view: dict[str, Any] = {"active": False}
         if self.session and self.session.lobby_data:
             lobby = self.session.lobby_data
@@ -2288,6 +2410,7 @@ class NativeMenuBridge:
                 "friends": self.steam_friends,
             },
             "coop_active": self.coop is not None,
+            "protected_session": self.campaign_slots.token if self.campaign_slots else "",
             "coop_state": self._coop_state_view(),
             "coop_disconnect": (
                 {
@@ -2330,8 +2453,20 @@ class NativeMenuBridge:
     def publish_state(self) -> None:
         self.state_seq += 1
         state = self.build_state()
-        atomic_write(self.state_json_path, json.dumps(state, indent=2))
-        atomic_write(self.state_lua_path, "return " + to_lua(state) + "\n")
+        for path, data in ((self.state_lua_path, "return " + to_lua(state) + "\n"),
+                           (self.state_json_path, json.dumps(state, indent=2))):
+            try:
+                atomic_write(path, data)
+            except OSError as exc:
+                failures = self._state_failures.get(path, 0) + 1
+                self._state_failures[path] = failures
+                if failures == 1 or failures % 10 == 0:
+                    LOGGER.warning("State write failed file=%s attempts=%d errno=%s retry=heartbeat",
+                                   path.name, failures, exc.errno)
+            else:
+                failures = self._state_failures.pop(path, 0)
+                if failures:
+                    LOGGER.info("State write recovered file=%s failures=%d", path.name, failures)
 
     def process_command_file(self, *, live: bool = False) -> bool:
         cmd, used_path, _ = read_json_with_meta(
@@ -2381,9 +2516,22 @@ class NativeMenuBridge:
         if watch_process and active_steam_id():
             self._open_steam_match()
         self.publish_state()
-        last_proc_check = time.monotonic()
+        # tasklist can take seconds. Never block Steam callbacks or motion on it.
+        stop_watch = threading.Event()
+        game_gone = threading.Event()
+
+        def watch():
+            while not stop_watch.wait(4):
+                if not is_process_running(watch_process) and not stop_watch.wait(0.5):
+                    if not is_process_running(watch_process):
+                        game_gone.set()
+                        return
+
+        if watch_process:
+            threading.Thread(target=watch, name="game-watch", daemon=True).start()
+        timer_res = _WinTimerResolution(1)
         next_menu_poll = 0.0
-        deadline = last_proc_check
+        deadline = time.monotonic()
         try:
             while True:
                 now = time.monotonic()
@@ -2397,22 +2545,26 @@ class NativeMenuBridge:
                     next_menu_poll = now + 0.040
                 if self.coop:
                     self.poll_coop()
+                timer_res.set_active(self.coop is not None)
                 now = time.monotonic()
                 if now - self._last_poll >= 1.2:
                     self._last_poll = now
                     if self.session:
                         self.poll_session()
                     self.publish_state()
-                if watch_process and now - last_proc_check >= 4.0:
-                    last_proc_check = now
-                    if not is_process_running(watch_process):
-                        break
-                interval = 0.008 if self.coop else 0.05
+                if game_gone.is_set():
+                    LOGGER.info("Game process exited, closing multiplayer session")
+                    break
+                interval = 0.003 if self.coop else 0.05
                 deadline = max(deadline + interval, now)
                 time.sleep(max(0.0, deadline - time.monotonic()))
         except KeyboardInterrupt:
             pass
         finally:
+            if self.campaign_slots:
+                self.campaign_slots.release()
+            timer_res.release()
+            stop_watch.set()
             self.emote_audio.select(0)
             if self.coop:
                 close_reason = "host_left" if not getattr(self.coop, "host", "") else None
@@ -2420,6 +2572,8 @@ class NativeMenuBridge:
                     self.coop.close(reason=close_reason)
                 except TypeError:
                     self.coop.close()
+            if self.steam_match and self.steam_match.lobby:
+                self.steam_match.leave_current()
             if self.steam_link:
                 self.steam_link.close()
             self.stop_embedded_server()
@@ -2458,6 +2612,8 @@ def main() -> None:
             bridge.process_command_file()
             bridge.publish_state()
         else:
+            if os.name == "nt" and args.watch_process == "HelloNeighbor-Win64-Shipping.exe":
+                bridge.campaign_slots = CampaignSlots(Path(os.environ["LOCALAPPDATA"]) / "HelloNeighbor/Saved/SaveGames")
             bridge.run_forever(watch_process=args.watch_process or None)
     except Exception as exc:
         log_failure("native bridge", exc, severity="CRASH")

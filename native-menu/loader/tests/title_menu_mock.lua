@@ -120,6 +120,8 @@ function startup:IsInViewport() return self.visible end
 
 local pressed_keys = {}
 local pc = object({})
+function pc:GetWorld() return {GetAddress=function() return 1 end} end
+function pc:IsLocalPlayerController() return true end
 function pc:IsInputKeyDown(key_struct)
     return pressed_keys[key_struct.KeyName:ToString()] == true
 end

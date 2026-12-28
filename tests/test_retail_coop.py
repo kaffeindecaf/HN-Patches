@@ -66,9 +66,85 @@ class SplitEndpoint(Endpoint):
 
 
 class RetailCoop(unittest.TestCase):
+    def make_session(self, guest=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return net.Session(SplitEndpoint(A if guest else HOST), HOST if guest else "",
+                           Path(tmp.name), lambda *_: None, json.dumps)
+
+    def test_stalled_pose_uses_observation_and_recovers(self):
+        h = self.make_session()
+        now = net.time.monotonic()
+        h.frame = observe(10)
+        h.tick_world(now)
+        h.pose_frame = observe(120, epoch=h.world.epoch)
+        h.last_pose_at = now
+        for offset, expected in [(0, 120), (1, 10)]:
+            h.tick_motion(now + offset)
+            self.assertEqual(h.world.players[HOST]["p"], pos(expected))
+        h.last_pose_at = now + 2
+        h.tick_motion(now + 2)
+        self.assertEqual(h.world.players[HOST]["p"], pos(120))
+        h.pose_frame["epoch"] += 1
+        h.tick_motion(now + 2.1)
+        self.assertEqual(h.world.players[HOST]["p"], pos(10))
+
+    def test_rotated_frame_and_failed_output_recover(self):
+        h = self.make_session()
+        path = h.pose_source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{")
+        Path(str(path) + ".bak").write_text(json.dumps(observe(14, token=h.token, obs_seq=1)))
+        self.assertEqual(h.read_local(path, 4096)["p"], pos(14))
+        path.write_text(json.dumps(observe(15, token=h.token, obs_seq=2)))
+        self.assertEqual(h.read_local(path, 4096)["p"], pos(15))
+        with patch.object(h, "write", side_effect=[OSError(28, "disk"), None]):
+            self.assertFalse(h.publish(path, "a"))
+            self.assertTrue(h.publish(path, "b"))
+            self.assertFalse(h._publish_errors)
+
+    def test_partial_snapshot_timeout_requests_one_repair(self):
+        h, g = self.make_session(), self.make_session(True)
+        h.world.observe(HOST, observe(), True)
+        g.room = h.token
+        sent = []
+        g.send = lambda *a, **k: sent.append(k) or True
+        g.receive_world(HOST, dict(world=h.world.snapshot(), chunk=dict(id=1, index=0, total=2)))
+        self.assertIsNotNone(g._rx_chunk)
+        g._rx_chunk["progress_at"] -= 5
+        g.tick()
+        g.tick()
+        self.assertEqual(sum(bool(m.get("resync")) for m in sent), 1)
+
+    def test_bad_packet_does_not_block_next_receive(self):
+        h = self.make_session()
+        self.assertFalse(h.send(A, value=float("nan")))
+        self.assertIsNone(net.decode(net.encode({"seq": 1}) + b"trailing"))
+        h.io.queue = [(A, net.encode({"seq": i})) for i in [1, 2]]
+        with patch.object(h, "receive", side_effect=[TypeError("map"), None]) as recv:
+            h.tick()
+            self.assertEqual(recv.call_count, 2)
+
+    def test_lua_can_rotate_pose_during_bridge_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pose = net.Path(tmp) / "pose.json"
+            pose.write_bytes(b"first")
+            with net._open_frame(pose) as reader:
+                pose.rename(net.Path(tmp) / "pose.json.bak")
+                pose.write_bytes(b"second")
+                self.assertEqual(reader.read(), b"first")
+            self.assertEqual(pose.read_bytes(), b"second")
+
     def setUp(self):
         self.w = net.World()
         self.w.observe(HOST, observe(objects={KEY:item(False)}), True)
+
+    def test_native_day_mode_follows_host_without_latching(self):
+        for mode in ("DayNoon", "DayEvening", "DayNight", "DayMorning", "DayNoon"):
+            self.w.observe(HOST, observe(flags={mode: True}), True)
+            self.w.observe(A, observe(flags={"DayNight": True}), False)
+            view = net.clean_snapshot(self.w.snapshot())
+            self.assertEqual(view["flags"], {mode: True})
 
     def test_overlapping_catches_preserve_first_recovery_and_other_players(self):
         self.w.observe(A, observe(10, underwater=True, objects={KEY:item(True)}), False)
@@ -180,6 +256,29 @@ class RetailCoop(unittest.TestCase):
     def release(self, speed=1600, x=110):
         self.w.observe(A, observe(held="", objects={BOX:dict(item(False, 2), p=pos(x), throw_speed=speed)}), False)
 
+    def test_throw_contact_after_physics_stops_prop(self):
+        self.prepare_throw()
+        self.release(speed=850)
+        self.w.observe(A, observe(objects={BOX:dict(item(False, 3), p=pos(320), throw_speed=0)}), False)
+        self.assertIn(B, self.w.snapshot()["impacts"])
+
+    def test_local_replica_survives_skipped_updates_and_map_change(self):
+        h = self.make_session()
+        objects = {str(i): item(False) for i in range(680)}
+        def frame(seq, epoch=1):
+            out = dict(map="Main_Level", epoch=epoch, objects=objects, replica_seq=seq)
+            h._compact_replica(out, seq)
+            return out
+        self.assertEqual(len(frame(1)["objects"]), 680)
+        h.pose_frame = {"replica_base": 1}
+        objects["0"]["v"] += 1
+        self.assertEqual(set(frame(2)["objects"]), {"0"})
+        objects["5"]["v"] += 1
+        self.assertEqual(set(frame(3)["objects"]), {"0", "5"})
+        self.assertEqual(len(frame(4, 2)["objects"]), 680)
+        del objects["0"]
+        self.assertEqual(len(frame(5)["objects"]), 679)
+
     def test_guest_throw_knocks_nearest_player_and_drops_only_selected_item(self):
         self.prepare_throw()
         self.release()
@@ -263,7 +362,11 @@ class RetailCoop(unittest.TestCase):
             now = 100.0
             with patch.object(net.time, "monotonic", lambda: now):
                 h = net.Session(a, "", Path(tmp), lambda *_: None, json.dumps)
-                g = net.Session(b, HOST, Path(tmp), lambda *_: None, json.dumps)
+                published = {}
+                def publish(path, data):
+                    published[path] = data
+                    return True
+                g = net.Session(b, HOST, Path(tmp), publish, json.dumps)
 
                 def step(count):
                     nonlocal now
@@ -283,10 +386,24 @@ class RetailCoop(unittest.TestCase):
                 self.assertTrue(any(r["event"] == "session_join" and r["trace_id"] == h.trace_id
                                     and r["role"] == "guest" for r in trace_records))
                 self.assertEqual(g.view["players"][A]["p"], pos(15))
+                self.assertEqual(g.view["checkpoint"], h.world.checkpoint)
+                self.assertIsNotNone(g.view["checkpoint"])
+                header = published[g.pose_output].splitlines()[0].split()
+                self.assertEqual(len(header), 5)
+                self.assertTrue(0 < int(header[-1]) <= g.motion_seqs[HOST])
                 self.assertEqual(g.emote_peers, {HOST})
                 self.assertEqual(h.emote_peers, {A})
+                self.assertEqual(g.skin_peers, {HOST})
+                self.assertEqual(h.skin_peers, {A})
+                self.assertEqual(g.rattical_peers, {HOST})
+                self.assertEqual(h.rattical_peers, {A})
+                h.frame["skin"], g.frame["skin"] = 7, 7
                 h.frame["emote"], g.frame["emote"] = 1, 2
                 step(20)
+                self.assertEqual(g.view["players"][HOST]["skin"], 7)
+                self.assertEqual(h.world.players[A]["skin"], 7)
+                self.assertIn(" 1 7\n", published[g.pose_output])
+                h.frame["skin"], g.frame["skin"] = 0, 0
                 self.assertEqual(g.view["players"][HOST]["emote"], 1)
                 self.assertEqual(h.world.players[A]["emote"], 2)
                 self.assertEqual(g.view["players"][A]["emote"], 2)
@@ -294,6 +411,20 @@ class RetailCoop(unittest.TestCase):
                 step(20)
                 self.assertNotIn("emote", g.view["players"][HOST])
                 self.assertNotIn("emote", h.world.players[A])
+                self.assertNotIn("skin", h.world.players[A])
+                self.assertNotIn("skin", g.view["players"][HOST])
+                self.assertEqual(h.pump_peers, {A})
+                self.assertEqual(g.pump_peers, {HOST})
+                h.frame["pump"] = g.frame["pump"] = True
+                g.frame["skin"] = 4
+                step(20)
+                self.assertIn(" 0 0 P\n", published[g.pose_output])
+                self.assertTrue(h.world.players[A]["pump"])
+                self.assertEqual(h.world.players[A]["skin"], 4)
+                h.frame["pump"] = g.frame["pump"] = False
+                step(20)
+                self.assertNotIn("pump", g.view["players"][HOST])
+                self.assertNotIn("pump", h.world.players[A])
 
                 b.hold_world = True
                 h.frame = observe(100, objects={KEY: item(True)})
@@ -378,6 +509,19 @@ class RetailCoop(unittest.TestCase):
         decoded = net.decode_motion(net.encode_motion(room, 1, 1, players), room)[2]
         self.assertTrue(decoded[A]["cut"])
         self.assertFalse(any("emote" in p for p in decoded.values()))
+
+    def test_skins_do_not_expand_packets_or_break_older_guests(self):
+        room = "1234567890abcdef"
+        for skin in range(1, 8):
+            players = {HOST: dict(p=pos(0), cut=False, emote=2, skin=skin)}
+            packet = net.encode_motion(room, 1, 1, players)
+            legacy = net.encode_motion(room, 1, 1, players, skins=False)
+            self.assertEqual(len(packet), len(legacy))
+            self.assertEqual(net.decode_motion(packet, room)[2], players)
+            self.assertNotIn("skin", net.decode_motion(legacy, room)[2][HOST])
+            older_skin_peer = net.encode_motion(room, 1, 1, players, rattical=False)
+            self.assertEqual(older_skin_peer, legacy if skin == 7 else packet)
+            self.assertIsNone(net.decode_motion(packet[:-1] + bytes([128]), room))
 
     def test_motion_packet_room_size_and_field_bounds(self):
         room = "1234567890abcdef"
@@ -749,7 +893,7 @@ class RetailCoop(unittest.TestCase):
         self.assertFalse(ack_b["ok"])
         self.assertEqual(ack_b["code"], "locker_occupied")
         self.assertEqual(self.w.lockers[locker], A)
-        self.assertFalse(self.w.snapshot()["mods"]["teammate_collision"])
+        self.assertTrue(self.w.snapshot()["mods"]["teammate_collision"])
 
         # A exits -> B can enter
         ack_exit = self.w.apply_intent(A, dict(req_id=2, obj_id=locker, kind="locker", intent="locker_exit", args={}, epoch=1, expected_rev=0), False)
@@ -827,6 +971,20 @@ class RetailCoop(unittest.TestCase):
         self.w.apply_intent(A, dict(req_id=21, obj_id=cart, kind="cart", intent="cart_release", args={}, epoch=2, expected_rev=0), False)
         ack_b2 = self.w.apply_intent(B, dict(req_id=2, obj_id=cart, kind="cart", intent="cart_claim", args={}, epoch=2, expected_rev=0), False)
         self.assertTrue(ack_b2["ok"])
+
+    def test_host_leave_reaches_remaining_guests_after_channel_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link = SplitEndpoint(HOST)
+            h = net.Session(link, "", Path(tmp), lambda *_: None, json.dumps)
+            h.last = {A: 1, B: 1}
+            sent = []
+            def deliver(peer, packet, reliable):
+                if peer == A:
+                    raise OSError("channel gone")
+                sent.append((peer, net.decode(packet)["reason"], reliable))
+            link.send = deliver
+            h.close()
+            self.assertEqual(sent, [(B, "host_left", True)])
 
     def test_clean_host_leave_and_kick_immediate_goodbye(self):
         # Test 1: Host close() sends immediate goodbye("host_left") — no 45s wait!
@@ -1132,3 +1290,169 @@ class RetailCoop(unittest.TestCase):
                 self.assertEqual(count_after, count_before + 1)
                 self.assertEqual(h.recent_acks[-1]["req_id"], net.MAX_ACKS_HISTORY + 1)
 
+    def test_shotgun_kill_host_shoots_guest_drops_items_respawns_and_acks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = SplitEndpoint(HOST), SplitEndpoint(A)
+            a.other, b.other = b, a
+            now = 100.0
+            with patch.object(net.time, "monotonic", lambda: now):
+                h = net.Session(a, "", Path(tmp), lambda *_: None, json.dumps)
+                g = net.Session(b, HOST, Path(tmp), lambda *_: None, json.dumps)
+
+                def step(count=35):
+                    nonlocal now
+                    for _ in range(count):
+                        now += 0.01
+                        g.tick()
+                        h.tick()
+
+                h.frame = observe(81, checkpoint=True, checkpoint_pose=pos(81),
+                                  objects={KEY: item(False), BOX: item(False)})
+                g.frame = observe(20)
+                step()
+                # Guest picks up KEY
+                g.frame = observe(20, intents=[
+                    dict(req_id=1, obj_id=KEY, kind="item", intent="pickup_item",
+                         args={}, epoch=1, expected_rev=1)
+                ])
+                step()
+                self.assertEqual(h.world.objects[KEY]["owner"], A)
+
+                # Host shoots guest -> recovery created with reason="shotgun", KEY dropped, respawn at checkpoint
+                ok, _ = h.shotgun_kill(A)
+                self.assertTrue(ok)
+                self.assertEqual(h.world.players[A]["p"], pos(81))
+                # Self-target and bad ID rejected
+                self.assertFalse(h.shotgun_kill(HOST)[0])
+                self.assertFalse(h.shotgun_kill("not-a-steam-id")[0])
+                step()
+
+                rec = g.view["recoveries"].get(A)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["reason"], "shotgun")
+                self.assertEqual(rec["spawn"], pos(81))
+                self.assertIn(KEY, rec["dropped"])
+                self.assertFalse(rec["acked"])
+                self.assertEqual(h.world.objects[KEY]["owner"], "")
+
+                # Guest teleports to checkpoint and acks recovery cleanly
+                g.frame = observe(81, intents=[
+                    dict(req_id=2, obj_id="", kind="controller", intent="ack_recovery",
+                         args={"recovery_seq": rec["seq"]}, epoch=1, expected_rev=0)
+                ])
+                step()
+                self.assertTrue(h.world.recoveries[A]["acked"])
+                self.assertTrue(g.view["recoveries"][A]["acked"])
+                self.assertEqual(h.world.players[A]["p"], pos(81))
+                self.assertTrue(any(ack["req_id"] == 2 and ack["ok"] for ack in g.recent_acks))
+
+    def test_shotgun_kill_guest_shoots_host_and_cooldown_rejects_spam(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = SplitEndpoint(HOST), SplitEndpoint(A)
+            a.other, b.other = b, a
+            now = 100.0
+            with patch.object(net.time, "monotonic", lambda: now):
+                h = net.Session(a, "", Path(tmp), lambda *_: None, json.dumps)
+                g = net.Session(b, HOST, Path(tmp), lambda *_: None, json.dumps)
+
+                def step(count=35):
+                    nonlocal now
+                    for _ in range(count):
+                        now += 0.01
+                        g.tick()
+                        h.tick()
+
+                h.frame = observe(60, checkpoint=True, checkpoint_pose=pos(60),
+                                  objects={KEY: item(True)})
+                g.frame = observe(15)
+                step()
+                self.assertEqual(h.world.objects[KEY]["owner"], HOST)
+
+                # Guest shoots host via Session.shotgun_kill -> host processes intent & creates shotgun recovery
+                ok, _ = g.shotgun_kill(HOST)
+                self.assertTrue(ok)
+                req_id_1 = g._local_req_seq
+                step()
+
+                rec = h.world.recoveries.get(HOST)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["reason"], "shotgun")
+                self.assertEqual(rec["spawn"], pos(60))
+                self.assertIn(KEY, rec["dropped"])
+                self.assertEqual(h.world.objects[KEY]["owner"], "")
+                self.assertTrue(any(ack["req_id"] == req_id_1 and ack["ok"] for ack in g.recent_acks))
+
+                # Host acks its own recovery
+                self.assertTrue(h.world.ack_recovery(HOST, rec["seq"]))
+                self.assertTrue(h.world.recoveries[HOST]["acked"])
+
+                # Immediate duplicate spam from guest within 0.65s cooldown is rejected with "cooldown"
+                spam_ack = h.world.apply_intent(
+                    A,
+                    dict(req_id=req_id_1 + 1, obj_id="", kind="", intent="shotgun_kill",
+                         args={"target_id": HOST}, epoch=1, expected_rev=0),
+                    False,
+                    now=now + 0.1,
+                )
+                self.assertFalse(spam_ack["ok"])
+                self.assertEqual(spam_ack["code"], "cooldown")
+
+                # After 0.65s cooldown passes, another shot succeeds
+                later_ack = h.world.apply_intent(
+                    A,
+                    dict(req_id=req_id_1 + 2, obj_id="", kind="", intent="shotgun_kill",
+                         args={"target_id": HOST}, epoch=1, expected_rev=0),
+                    False,
+                    now=now + 1.0,
+                )
+                self.assertTrue(later_ack["ok"])
+                self.assertEqual(h.world.recoveries[HOST]["reason"], "shotgun")
+                self.assertEqual(h.world.recoveries[HOST]["seq"], rec["seq"] + 1)
+
+    def test_remote_sfx_broadcast_bidirectional_and_rate_limited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = SplitEndpoint(HOST), SplitEndpoint(A)
+            a.other, b.other = b, a
+            now = 100.0
+            with patch.object(net.time, "monotonic", lambda: now):
+                h = net.Session(a, "", Path(tmp), lambda *_: None, json.dumps)
+                g = net.Session(b, HOST, Path(tmp), lambda *_: None, json.dumps)
+
+                def step(count=35):
+                    nonlocal now
+                    for _ in range(count):
+                        now += 0.01
+                        g.tick()
+                        h.tick()
+
+                h.frame = observe(objects={KEY: item(False)})
+                g.frame = observe(15)
+                step()
+
+                # Unwhitelisted SFX rejected
+                self.assertFalse(h.broadcast_sfx("arbitrary.wav"))
+                self.assertFalse(g.broadcast_sfx("../evil"))
+
+                # Host -> Guest
+                self.assertTrue(h.broadcast_sfx("pump_shotgun"))
+                g.tick()
+                self.assertEqual(g.pop_sfx(), ["pump_shotgun"])
+                self.assertEqual(g.pop_sfx(), [])
+
+                # Rate limit (< 0.25s) suppresses immediate duplicate from host
+                self.assertTrue(h.broadcast_sfx("pump_shotgun"))
+                now += 0.05
+                g.tick()
+                self.assertEqual(g.pop_sfx(), [])
+
+                # After 0.25s passes, next shot SFX is accepted again
+                now += 0.30
+                self.assertTrue(h.broadcast_sfx("pump_shotgun"))
+                g.tick()
+                self.assertEqual(g.pop_sfx(), ["pump_shotgun"])
+
+                # Guest -> Host
+                self.assertTrue(g.broadcast_sfx("pump_shotgun"))
+                h.tick()
+                self.assertEqual(h.pop_sfx(), ["pump_shotgun"])
+                self.assertEqual(h.pop_sfx(), [])

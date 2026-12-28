@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 import socket
 import sys
@@ -29,6 +29,61 @@ def free_port() -> int:
 
 
 class NativeMenuBridgeTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Win32 campaign slots")
+    def test_disposable_campaign_slots(self):
+        with tempfile.TemporaryDirectory() as temp:
+            saves = Path(temp)
+            existing = saves / "slot1.sav"
+            existing.write_bytes(b"solo progress")
+            slots = bridge_mod.CampaignSlots(saves)
+            try:
+                slots.protect("session")
+                slots.protect("session")
+                self.assertEqual(len(slots.handles), 3)
+                for i in (1, 2, 3):
+                    path = saves / f"slot{i}.sav"
+                    with self.assertRaises(PermissionError):
+                        path.read_bytes()
+                    with self.assertRaises(PermissionError):
+                        path.write_bytes(b"multiplayer")
+            finally:
+                slots.release()
+            self.assertEqual(existing.read_bytes(), b"solo progress")
+            self.assertEqual(list(saves.iterdir()), [existing])
+            with existing.open("rb"):
+                with self.assertRaises(OSError):
+                    slots.protect("busy")
+            self.assertFalse(slots.handles)
+
+    def test_locked_state_file_recovers_on_heartbeat(self):
+        for locked in (self.bridge.state_lua_path, self.bridge.state_json_path):
+            written = []
+            def write(path, data):
+                if path == locked:
+                    raise PermissionError("locked")
+                written.append(path)
+            with patch.object(bridge_mod, "atomic_write", side_effect=write):
+                self.bridge.publish_state()
+                self.assertEqual(len(written), 1)
+                self.assertEqual(self.bridge._state_failures, {locked: 1})
+            self.bridge.publish_state()
+            self.assertFalse(self.bridge._state_failures)
+
+    def test_guest_returns_to_menu_on_host_departure_or_timeout(self):
+        for cause, reason in (("admit_revoked", "host_left"), ("timeout", "timeout"),
+                              ("host_left", "host_left")):
+            with self.subTest(cause=cause), patch.object(self.bridge, "publish_state"):
+                session = Mock(host="76561198000000001", disconnect_reason=cause)
+                session.tick.side_effect = TimeoutError("Host disconnected")
+                self.bridge.coop = session
+                self.bridge.steam_coop = True
+                self.bridge.steam_match = Mock()
+                self.bridge.poll_coop()
+                self.assertIsNone(self.bridge.coop)
+                self.bridge.steam_match.leave_current.assert_called_once()
+                self.assertEqual(self.bridge.coop_disconnect_reason, reason)
+                self.bridge.steam_match = None
+
     def test_emote_audio_plays_once_and_expires(self):
         events = []
         self.runtime_dir.mkdir(exist_ok=True)
@@ -356,6 +411,31 @@ class NativeMenuBridgeTests(unittest.TestCase):
         self.bridge.poll_session()
         assert self.bridge.teleport_command is not None
         self.assertEqual(self.bridge.teleport_command["map"], "Fear_Supermarket")
+
+    def test_shotgun_sound_hit_and_remote_sfx_bridge_wiring(self) -> None:
+        session = Mock(host="", disconnect_reason="", goodbye_reason="", sent_map=True)
+        session.shotgun_kill.return_value = (True, "Eliminated peer-1 with Pump Shotgun.")
+        session.pop_sfx.return_value = ["pump_shotgun"]
+        session.world = Mock(barrier=None)
+        self.bridge.coop = session
+
+        with patch.object(self.bridge, "_play_weapon_sfx", return_value=True) as play_sfx:
+            self.bridge.handle_command("play_shotgun_sound", {"shells_left": 4})
+            play_sfx.assert_called_once_with("pump_shotgun")
+            session.broadcast_sfx.assert_called_once_with("pump_shotgun")
+
+            self.bridge.handle_command("shotgun_hit", {
+                "target_kind": "player",
+                "target_id": "76561198000000002",
+                "damage": 185,
+                "fx": 1.0,
+                "fy": 0.0,
+            })
+            session.shotgun_kill.assert_called_once_with("76561198000000002")
+
+            play_sfx.reset_mock()
+            self.bridge.poll_coop()
+            play_sfx.assert_called_once_with("pump_shotgun")
 
 
 if __name__ == "__main__":

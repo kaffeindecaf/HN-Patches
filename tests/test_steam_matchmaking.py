@@ -58,6 +58,18 @@ class MatchmakingTests(unittest.TestCase):
         self.assertEqual(left, [LOBBY])
         self.assertEqual(self.match.lobby, 0)
 
+    def test_host_closes_lobby_for_waiting_guests(self):
+        self.match.set_data = lambda lobby, k, v: self.data.update({k:v})
+        self.match.set_joinable = lambda lobby, enabled: None
+        left = []
+        self.match.leave = left.append
+        self.match.leave_current()
+        self.assertEqual(self.data[b"kp_closed"], b"1")
+        self.match.me, self.match.owner, self.match.lobby = GUEST, HOST, LOBBY
+        self.assertIsNone(self.match.current())
+        self.assertEqual(left, [LOBBY, LOBBY])
+        self.assertFalse(self.match.lobby)
+
     def test_reject_owner_change_even_if_metadata_remains(self):
         self.match.get_owner = lambda lobby: int(GUEST)
         self.match.set_joinable = lambda lobby, enabled: None

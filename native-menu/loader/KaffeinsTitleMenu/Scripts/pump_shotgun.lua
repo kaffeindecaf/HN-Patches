@@ -5,10 +5,10 @@
 local M = {}
 
 local MAX_SHELLS = 5
-local PUMP_COOLDOWN = 0.85
+local PUMP_COOLDOWN = 0.72
 local RELOAD_TIME = 1.55
 local MAX_RANGE = 2400.0
-local HIT_CONE_DOT = 0.90 -- ~25 deg generous shotgun pellet spread cone
+local HIT_CONE_DOT = 0.987 -- approximately nine degrees
 
 local RARE_BLUE = { R = 0.14, G = 0.52, B = 0.96, A = 0.92 }
 local RARE_DARK = { R = 0.04, G = 0.12, B = 0.28, A = 0.86 }
@@ -37,21 +37,77 @@ local function is_valid(obj)
     return ok and res == true
 end
 
-local function get_local_human()
-    if type(FindFirstOf) ~= "function" then return nil, nil end
-    local ok, h = pcall(FindFirstOf, "BP_Human_C")
-    if not ok or not is_valid(h) then return nil, nil end
-    local cok, pc = pcall(function() return h:GetController() end)
-    if not cok or not is_valid(pc) then return nil, nil end
-    local lok, is_local = pcall(function() return pc:IsLocalPlayerController() end)
-    if not lok or is_local ~= true then return nil, nil end
-    return h, pc
+-- Only keep names across frames. UE4SS wrappers for spawned actors can
+-- outlive their world when a level changes.
+local carried = {}
+local function carry(owner, mesh, equipped, yaw, pitch, camera, kick, slog)
+    local key = owner:GetFullName()
+    local name = carried[key]
+    if not name and not equipped then return end
+    local gun
+    if name then
+        local attached={}
+        owner:GetAttachedActors(attached)
+        for _,item in pairs(attached) do
+            local a=item:get()
+            if a and a:GetFullName()==name then gun=a; break end
+        end
+    end
+    if not gun or gun:GetAddress()==0 then
+        if name then carried[key]=nil; error("Lost gun "..name) end
+        if not equipped then return end
+        local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        local registry = StaticFindObject("/Script/AssetRegistry.Default__AssetRegistryHelpers")
+        local model = registry:GetAsset({ObjectPath=FName("/Game/KPSkins/KPPump.KPPump"),
+            PackageName=FName("/Game/KPSkins/KPPump"), PackagePath=FName("/Game/KPSkins"),
+            AssetName=FName("KPPump"), AssetClass=FName("StaticMesh")})
+        if not model or model:GetAddress()==0 then error("Missing KPPump mesh") end
+        local tr = {Translation=owner:K2_GetActorLocation(),Rotation={X=0,Y=0,Z=0,W=1},Scale3D={X=1,Y=1,Z=1}}
+        local a = gs:BeginDeferredActorSpawnFromClass(owner,StaticFindObject("/Script/Engine.StaticMeshActor"),tr,1,owner)
+        a.StaticMeshComponent.Mobility=2
+        gun = gs:FinishSpawningActor(a,tr)
+        local full = gun:GetFullName()
+        carried[key] = full
+        gun:SetActorEnableCollision(false)
+        local comp = gun.StaticMeshComponent
+        comp.Mobility=2
+        comp:SetCollisionEnabled(0)
+        comp:SetStaticMesh(model)
+        gun:K2_AttachToComponent(mesh,FName("DEF-hand_R"),2,2,1,false)
+        local parent = gun:GetAttachParentActor()
+        if not parent or parent:GetAddress() ~= owner:GetAddress() then
+            gun:K2_DestroyActor()
+            carried[key]=nil
+            error("Hand attachment failed")
+        end
+        slog("INFO","Mounted "..full.." on "..key)
+    end
+    if not equipped then
+        carried[key] = nil
+        gun:K2_DestroyActor()
+        return
+    end
+    local pos = mesh:GetSocketLocation(FName("DEF-hand_R"))
+    if camera then
+        local y,p = math.rad(yaw),math.rad(pitch)
+        local f = 21 - 5*kick
+        local d = f*math.cos(p)+16*math.sin(p)
+        pos = {X=camera.X+d*math.cos(y)-12*math.sin(y), Y=camera.Y+d*math.sin(y)+12*math.cos(y),
+               Z=camera.Z+f*math.sin(p)-16*math.cos(p)}
+        yaw = yaw-5
+    end
+    gun:K2_SetActorLocationAndRotation(pos,{Pitch=pitch+7*kick,Yaw=yaw,Roll=0},false,{},true)
 end
 
 local function get_aim_ray(human, pc)
     local ok_rot, rot = pcall(function() return pc:GetControlRotation() end)
     local ok_loc, loc = pcall(function() return human:K2_GetActorLocation() end)
     if not (ok_rot and ok_loc and rot and loc) then return nil end
+    local ok, camera = pcall(function() return pc.PlayerCameraManager:GetCameraLocation() end)
+    if ok and camera then
+        loc = {X=camera.X,Y=camera.Y,Z=camera.Z-58}
+        rot = pc.PlayerCameraManager:GetCameraRotation()
+    end
     local pitch = math.rad(rot.Pitch or 0)
     local yaw = math.rad(rot.Yaw or 0)
     local cp, sp = math.cos(pitch), math.sin(pitch)
@@ -63,29 +119,165 @@ local function get_aim_ray(human, pc)
     }
 end
 
+local function is_default_object(obj)
+    local ok, name = pcall(function() return obj:GetFullName() end)
+    return ok and type(name) == "string" and name:find("Default__", 1, true) ~= nil
+end
+
+local function get_world_addr(actor)
+    if actor == nil then return nil end
+    local ok_w, w = pcall(function() return actor:GetWorld() end)
+    if not ok_w or w == nil then return nil end
+    local ok_a, addr = pcall(function() return w:GetAddress() end)
+    if ok_a and addr ~= nil then return addr end
+    return nil
+end
+
+local function find_neighbor(human, coop)
+    if coop and is_valid(coop.neighbor) and not is_default_object(coop.neighbor) then
+        return coop.neighbor
+    end
+    if type(FindAllOf) ~= "function" then
+        if type(FindFirstOf) == "function" then
+            local ok, n = pcall(FindFirstOf, "BP_Sosed_C")
+            if ok and is_valid(n) and not is_default_object(n) then return n end
+        end
+        return nil
+    end
+
+    local ok_all, list = pcall(FindAllOf, "BP_Sosed_C")
+    if not ok_all or not list then return nil end
+
+    local human_world = get_world_addr(human)
+    local ok_hloc, hloc = pcall(function() return human:K2_GetActorLocation() end)
+    if not ok_hloc then hloc = nil end
+
+    local best_n = nil
+    local best_d2 = nil
+    for _, n in ipairs(list) do
+        if is_valid(n) and not is_default_object(n) then
+            local same_world = true
+            if human_world ~= nil then
+                local nw = get_world_addr(n)
+                if nw ~= nil and nw ~= human_world then
+                    same_world = false
+                end
+            end
+            if same_world then
+                if hloc then
+                    local ok_nl, nloc = pcall(function() return n:K2_GetActorLocation() end)
+                    if ok_nl and nloc then
+                        local dx = (nloc.X or 0) - (hloc.X or 0)
+                        local dy = (nloc.Y or 0) - (hloc.Y or 0)
+                        local dz = (nloc.Z or 0) - (hloc.Z or 0)
+                        local d2 = dx * dx + dy * dy + dz * dz
+                        if not best_d2 or d2 < best_d2 then
+                            best_d2 = d2
+                            best_n = n
+                        end
+                    end
+                elseif not best_n then
+                    best_n = n
+                end
+            end
+        end
+    end
+    return best_n
+end
+
 local function dot_target(ray, tloc)
     local dx = tloc.X - ray.ox
     local dy = tloc.Y - ray.oy
-    local dz = (tloc.Z + 40.0) - ray.oz
-    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if dist < 1.0 or dist > MAX_RANGE then return nil, dist end
-    local dot = (dx * ray.fx + dy * ray.fy + dz * ray.fz) / dist
-    return dot, dist
+    local best_dot, best_dist = nil, nil
+    for _, z_off in ipairs({ -25.0, 0.0, 28.0, 58.0 }) do
+        local dz = (tloc.Z + z_off) - ray.oz
+        local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist >= 1.0 and dist <= MAX_RANGE then
+            local dot = (dx * ray.fx + dy * ray.fy + dz * ray.fz) / dist
+            if not best_dot or dot > best_dot then
+                best_dot, best_dist = dot, dist
+            end
+        end
+    end
+    return best_dot, best_dist
 end
 
-local function build_overlay(pc)
-    if StaticConstructObject == nil or FText == nil or not is_valid(pc) then return nil end
-    local uw_cls = asset("/Script/UMG.UserWidget")
+local function find_live_hud()
+    if type(FindAllOf) ~= "function" then return nil, nil, nil end
+    for _, class_name in ipairs({ "BP_Cursor_C", "BP_Inventory_C" }) do
+        local ok_all, list = pcall(FindAllOf, class_name)
+        if ok_all and list then
+            for _, hud in ipairs(list) do
+                if is_valid(hud) then
+                    local ok_v, vis = pcall(function() return hud:IsInViewport() and hud:IsVisible() end)
+                    if ok_v and vis == true then
+                        local ok_t, tree = pcall(function() return hud.WidgetTree end)
+                        if ok_t and is_valid(tree) then
+                            local ok_r, root_w = pcall(function() return tree.RootWidget end)
+                            if ok_r and is_valid(root_w) then
+                                return hud, tree, class_name
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil, nil
+end
+
+local function build_overlay(slog, warn_on_missing)
+    if StaticConstructObject == nil or FText == nil then return nil end
     local canvas_cls = asset("/Script/UMG.CanvasPanel")
     local img_cls = asset("/Script/UMG.Image")
     local txt_cls = asset("/Script/UMG.TextBlock")
-    local font_obj = asset("/Game/Fonts/NormalFont.NormalFont")
-    if not (uw_cls and canvas_cls and img_cls and txt_cls) then return nil end
+    local font_obj = asset("/Engine/EngineFonts/Roboto.Roboto")
+    if not (canvas_cls and img_cls and txt_cls) then
+        if warn_on_missing and slog then
+            slog("WARN", "Pump Shotgun HUD missing UMG classes")
+        end
+        return nil
+    end
 
-    local ok_w, root_widget = pcall(function() return StaticConstructObject(uw_cls, pc) end)
-    local ok_c, canvas = pcall(function() return StaticConstructObject(canvas_cls, root_widget) end)
-    if not (ok_w and ok_c and is_valid(root_widget) and is_valid(canvas)) then return nil end
-    pcall(function() root_widget.WidgetTree.RootWidget = canvas end)
+    local hud, tree, class_name = find_live_hud()
+    if not (hud and tree) then
+        if warn_on_missing and slog then
+            slog("WARN", "Pump Shotgun HUD skipped: no visible BP_Cursor_C or BP_Inventory_C")
+        end
+        return nil
+    end
+
+    local ok_c, canvas = pcall(function() return StaticConstructObject(canvas_cls, tree) end)
+    if not (ok_c and canvas and canvas:GetAddress()~=0) then
+        if warn_on_missing and slog then
+            slog("WARN", "Pump Shotgun HUD failed to construct root CanvasPanel")
+        end
+        return nil
+    end
+
+    local ok_slot, root_slot = pcall(function() return tree.RootWidget:AddChildToCanvas(canvas) end)
+    if not (ok_slot and root_slot ~= nil) then
+        if warn_on_missing and slog then
+            slog("WARN", "Pump Shotgun HUD failed to attach canvas to " .. tostring(class_name))
+        end
+        return nil
+    end
+
+    pcall(function()
+        root_slot:SetAnchors({ Minimum = { X = 0.0, Y = 0.0 }, Maximum = { X = 1.0, Y = 1.0 } })
+        root_slot:SetAlignment({ X = 0.0, Y = 0.0 })
+    end)
+    local ok_off = pcall(function()
+        root_slot:SetOffsets({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 0.0 })
+    end)
+    if not ok_off then
+        pcall(function()
+            root_slot:SetPosition({ X = 0.0, Y = 0.0 })
+            root_slot:SetSize({ X = 1920.0, Y = 1080.0 })
+        end)
+    end
+    pcall(function() root_slot:SetZOrder(85) end)
+    pcall(function() canvas:SetVisibility(3) end)
 
     local function place(widget, ax, ay, x, y, w, h, z)
         local slot = canvas:AddChildToCanvas(widget)
@@ -99,7 +291,7 @@ local function build_overlay(pc)
     end
 
     local function rect(ax, ay, x, y, w, h, color, z, angle)
-        local img = StaticConstructObject(img_cls, root_widget)
+        local img = StaticConstructObject(img_cls, tree)
         img:SetColorAndOpacity(color)
         local slot = place(img, ax, ay, x, y, w, h, z)
         if angle then
@@ -111,11 +303,13 @@ local function build_overlay(pc)
     end
 
     local function label(ax, ay, x, y, w, h, str, size, color, justify, z)
-        local tb = StaticConstructObject(txt_cls, root_widget)
+        local tb = StaticConstructObject(txt_cls, tree)
         local f = tb.Font
         f.Size = size
         if font_obj then f.FontObject = font_obj end
+        if font_obj then f.TypefaceFontName=FName("Bold") end
         tb:SetFont(f)
+        tb:SetRenderTransform({Translation={X=0,Y=0},Scale={X=.92,Y=1},Shear={X=-8,Y=0},Angle=0})
         tb:SetText(FText(str))
         tb:SetJustification(justify or 1)
         tb:SetColorAndOpacity({ SpecifiedColor = color, ColorUseRule = 0 })
@@ -125,7 +319,7 @@ local function build_overlay(pc)
         return tb
     end
 
-    local ui = { root = root_widget, canvas = canvas }
+    local ui = { root = canvas, canvas = canvas, hud = hud, tree = tree, hud_class = class_name, root_slot = root_slot }
 
     -- 1. Center shotgun crosshair (4 ticks + dot)
     ui.dot = rect(0.5, 0.5, 0, 0, 5, 5, WHITE, 20)
@@ -144,65 +338,87 @@ local function build_overlay(pc)
     for _, w in ipairs(ui.hm) do w:SetVisibility(1) end
 
     -- 3. Floating damage text
-    ui.dmg = label(0.5, 0.5, 65, -42, 220, 48, "", 28, GOLD, 0, 26)
+    ui.dmg = label(0.5, 0.5, 135, -42, 360, 48, "", 28, GOLD, 0, 26)
     ui.dmg:SetVisibility(1)
 
-    -- 4. Bottom-center stylized Pump Shotgun viewmodel silhouette (with recoil + muzzle flash)
-    local gun_canvas = StaticConstructObject(canvas_cls, root_widget)
-    ui.gun_slot = place(gun_canvas, 0.5, 1.0, 220, -145, 520, 260, 12)
-    ui.gun = gun_canvas
-    local function gpart(x, y, w, h, col, angle, z)
-        local img = StaticConstructObject(img_cls, root_widget)
-        img:SetColorAndOpacity(col)
-        local s = gun_canvas:AddChildToCanvas(img)
-        s:SetAnchors({ Minimum = { X = 0.5, Y = 0.5 }, Maximum = { X = 0.5, Y = 0.5 } })
-        s:SetAlignment({ X = 0.5, Y = 0.5 })
-        s:SetPosition({ X = x, Y = y })
-        s:SetSize({ X = w, Y = h })
-        s:SetZOrder(z or 12)
-        if angle then
-            pcall(function()
-                img:SetRenderTransform({ Translation = { X = 0, Y = 0 }, Scale = { X = 1, Y = 1 }, Shear = { X = 0, Y = 0 }, Angle = angle })
-            end)
-        end
-        img:SetVisibility(3)
-        return img, s
+    -- Selected slot with a diagonal pump profile and brass shell indicators.
+    local x,y = -106,-102
+    rect(1,1,x+2,y+4,118,118,INK,9)
+    rect(1,1,x,y,116,116,WHITE,10)
+    rect(1,1,x,y,108,108,RARE_DARK,11)
+    for i=0,11 do
+        local t=i/11
+        rect(1,1,x,y-49.5+i*9,108,9,{R=.018+t*.04,G=.08+t*.32,B=.33+t*.61,A=.98},12)
     end
-    -- Muzzle flash burst (hidden until fire)
-    ui.flash1 = gpart(-148, -42, 110, 40, FLASH, -18, 11)
-    ui.flash2 = gpart(-148, -42, 46, 108, FLASH, 14, 11)
-    ui.flash3 = gpart(-142, -42, 54, 54, WHITE, 45, 12)
-    ui.flash1:SetVisibility(1); ui.flash2:SetVisibility(1); ui.flash3:SetVisibility(1)
-    -- Barrel & under-tube
-    gpart(-42, -26, 255, 22, STEEL, -8, 13)
-    gpart(-42, -32, 240, 6, STEEL_HI, -8, 14)
-    gpart(-32, -8, 175, 18, STEEL, -8, 13)
-    -- Wooden pump foregrip (animated backward on cycle!)
-    ui.pump, ui.pump_slot = gpart(-42, -2, 86, 28, WOOD, -8, 14)
-    -- Receiver & grip & rear stock
-    gpart(92, -6, 112, 44, STEEL, -8, 14)
-    gpart(90, -14, 96, 10, STEEL_HI, -8, 15)
-    gpart(150, 38, 42, 74, WOOD, -24, 13)
-    gpart(185, 18, 110, 38, WOOD, -14, 13)
+    local function part(dx,dy,w,h,col,a,z)
+        rect(1,1,x+.81*dx+.59*dy,y-.59*dx+.81*dy,w,h,col,z or 16,-36+(a or 0))
+    end
+    part(2,1,104,10,INK,0,13)
+    part(-38,6,36,13,WOOD,-12)
+    part(-54,9,5,16,STEEL)
+    part(-32,1,23,4,GOLD,-12)
+    part(-18,10,7,17,WOOD,22)
+    part(30,-3,58,6,STEEL)
+    part(28,-6,57,2,WHITE)
+    part(24,4,43,5,STEEL_HI)
+    part(22,4,25,9,WOOD)
+    for i=12,32,4 do part(i,4,1,8,GOLD) end
+    part(-5,0,27,15,STEEL)
+    part(-6,-6,26,3,STEEL_HI)
+    part(-3,-1,12,4,INK)
+    part(55,-7,3,3,GOLD)
+    rect(1,1,x,y+50,108,6,RARE_BLUE,18)
+    ui.ammo=label(1,1,-292,-121,86,74,"5",44,WHITE,2,16)
+    rect(1,1,-236,-119,3,36,WHITE,15,13)
+    label(1,1,-203,-117,52,48,"∞",28,WHITE,1,16)
+    ui.title=label(1,1,-292,-69,220,35,"PUMP SHOTGUN",17,WHITE,2,16)
+    ui.shells={}
+    for i=1,MAX_SHELLS do
+        local sx=-275+(i-1)*11
+        ui.shells[i]=rect(1,1,sx,-89,7,11,WHITE,16)
+        rect(1,1,sx,-83,9,3,GOLD,17)
+    end
+    ui.flash1=rect(.5,.5,34,32,46,8,FLASH,18,30)
+    ui.flash2=rect(.5,.5,34,32,46,8,FLASH,18,-40)
+    ui.flash3=rect(.5,.5,34,32,16,16,WHITE,19,45)
 
-    -- 5. Bottom-right Fortnite Rare Pump Shotgun HUD slot card
-    rect(1.0, 1.0, -175, -92, 290, 116, RARE_BLUE, 10)
-    rect(1.0, 1.0, -175, -92, 278, 104, RARE_DARK, 11)
-    ui.title = label(1.0, 1.0, -175, -120, 260, 34, "PUMP SHOTGUN", 22, CREAM, 1, 14)
-    ui.ammo = label(1.0, 1.0, -175, -80, 260, 56, "5 / 5", 38, WHITE, 1, 14)
-    ui.hint = label(1.0, 1.0, -175, -46, 270, 28, "LMB FIRE  |  R RELOAD  |  CTRL+SHIFT+P", 13, CREAM, 1, 14)
-
-    pcall(function() root_widget:AddToViewport(80) end)
+    if slog then
+        slog("INFO", "Pump Shotgun HUD attached to " .. tostring(class_name))
+    end
     return ui
 end
 
-function M.start(send_command, log_event)
+function M.start(send_command, log_event, get_coop, controller, blocked, third_person)
+    local function get_local_human()
+        local pc = controller()
+        if not is_valid(pc) then return end
+        local h = pc:K2_GetPawn()
+        if is_valid(h) and h:IsA(StaticFindObject("/Script/HelloNeighbor.Human")) then return h,pc end
+    end
+    local function allowed(h)
+        if blocked() or h:IsUnderWater() then return false end
+        local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if gs:IsGamePaused(h) or h:IsPlayCutScene() then return false end
+        local c = get_coop()
+        return not c or not (c.knockdown or c.catch_active or c.inCut)
+    end
     local function slog(sev, msg)
         if type(log_event) == "function" then
             pcall(log_event, sev, "pump_shotgun", msg)
         end
     end
 
+    local retry = {}
+    local function mount(owner,mesh,on,yaw,pitch,camera,kick)
+        local key = owner:GetFullName()
+        if not on and not carried[key] then return end
+        if on and os.clock() < (retry[key] or 0) then return end
+        local ok,err = pcall(carry,owner,mesh,on,yaw,pitch,camera,kick,slog)
+        if not ok then
+            retry[key] = os.clock()+3
+            slog("WARN","Carry failed "..tostring(err))
+        end
+    end
     local state = {
         equipped = false,
         shells = MAX_SHELLS,
@@ -212,32 +428,34 @@ function M.start(send_command, log_event)
         hitmarker_until = 0,
         dmg_until = 0,
         recoil_until = 0,
+        last_hud_warn = -10,
         ui = nil,
         started = false,
+        get_coop = get_coop,
     }
 
     local function destroy_ui()
-        if state.ui and is_valid(state.ui.root) then
-            pcall(function() state.ui.root:RemoveFromParent() end)
+        if state.ui then
+            local old = state.ui
+            state.ui = nil
+            if is_valid(old.hud) then
+                pcall(function() old.root:RemoveFromParent() end)
+            end
         end
-        state.ui = nil
     end
 
     local function refresh_ui()
         local ui = state.ui
-        if not ui or not is_valid(ui.root) then return end
+        if not ui then return end
         local now = os.clock()
         local reloading = state.reload_until > now
-        pcall(function()
-            if reloading then
-                ui.ammo:SetText(FText("RELOADING..."))
-                ui.ammo:SetColorAndOpacity({ SpecifiedColor = GOLD, ColorUseRule = 0 })
-            else
-                ui.ammo:SetText(FText(tostring(state.shells) .. " / " .. tostring(MAX_SHELLS)))
-                ui.ammo:SetColorAndOpacity({ SpecifiedColor = state.shells <= 1 and GOLD or WHITE, ColorUseRule = 0 })
-            end
-        end)
-
+        if ui.count ~= state.shells or ui.loading ~= reloading then
+            ui.ammo:SetText(FText(tostring(state.shells)))
+            ui.ammo:SetColorAndOpacity({SpecifiedColor=state.shells<=1 and GOLD or WHITE,ColorUseRule=0})
+            ui.title:SetText(FText(reloading and "RELOADING" or "PUMP SHOTGUN"))
+            for i,w in ipairs(ui.shells) do w:SetColorAndOpacity(i<=state.shells and WHITE or INK) end
+            ui.count,ui.loading=state.shells,reloading
+        end
         -- Crosshair bloom & muzzle flash & recoil kickback
         local kick = math.max(0.0, (state.recoil_until - now) / 0.25)
         local spread = 22 + kick * 28
@@ -246,10 +464,6 @@ function M.start(send_command, log_event)
             ui.ch_bot_s:SetPosition({ X = 0, Y = spread })
             ui.ch_lft_s:SetPosition({ X = -spread, Y = 0 })
             ui.ch_rgt_s:SetPosition({ X = spread, Y = 0 })
-            ui.gun_slot:SetPosition({ X = 220 + kick * 34, Y = -145 + kick * 28 })
-            local pump_t = math.max(0.0, (state.next_fire - now) / PUMP_COOLDOWN)
-            local pump_back = (pump_t > 0.25 and pump_t < 0.72) and math.sin((pump_t - 0.25) / 0.47 * math.pi) * 28 or 0
-            ui.pump_slot:SetPosition({ X = -42 + pump_back, Y = -2 + pump_back * 0.14 })
         end)
 
         local flash_vis = now < state.flash_until and 3 or 1
@@ -268,7 +482,7 @@ function M.start(send_command, log_event)
         local now = os.clock()
         state.hitmarker_until = now + 0.28
         state.dmg_until = now + 0.75
-        if state.ui and is_valid(state.ui.dmg) then
+        if state.ui and is_valid(state.ui.hud) then
             pcall(function()
                 state.ui.dmg:SetText(FText(dmg_text))
                 state.ui.dmg:SetColorAndOpacity({ SpecifiedColor = color or GOLD, ColorUseRule = 0 })
@@ -283,33 +497,34 @@ function M.start(send_command, log_event)
         slog("INFO", "Pump Shotgun reloading shells=" .. tostring(state.shells))
     end
 
-    local function knockback_actor(target, ray, push, lift)
-        local pushed = false
-        pcall(function()
-            target:LaunchCharacter({ X = ray.fx * push, Y = ray.fy * push, Z = lift }, true, true)
-            pushed = true
+    local function knockback_neighbor(target, ray)
+        local launched = pcall(function()
+            target:LaunchCharacter({ X = ray.fx * 1100.0, Y = ray.fy * 1100.0, Z = 380.0 }, true, true)
         end)
-        if not pushed then
+        local teleported = false
+        if not launched then
             local ok_l, tloc = pcall(function() return target:K2_GetActorLocation() end)
             if ok_l and tloc then
-                pcall(function()
+                teleported = pcall(function()
                     target:K2_TeleportTo(
-                        { X = tloc.X + ray.fx * 240.0, Y = tloc.Y + ray.fy * 240.0, Z = tloc.Z + 35.0 },
+                        { X = tloc.X + ray.fx * 160.0, Y = tloc.Y + ray.fy * 160.0, Z = tloc.Z + 25.0 },
                         { Pitch = 0, Yaw = ray.yaw, Roll = 0 }
                     )
-                    pushed = true
                 end)
             end
         end
-        return pushed
+        local state_reset = pcall(function() target:SetState(0) end)
+        return launched, teleported, state_reset
     end
 
     local function fire()
         if not state.equipped then return false end
         local human, pc = get_local_human()
-        if not human then return false end
+        if not human or not allowed(human) then return false end
         local now = os.clock()
-        if state.reload_until > now or now < state.next_fire then return true end
+        if now < state.next_fire then return true end
+        if state.reload_until > now and state.shells == 0 then return true end
+        state.reload_until = 0
         if state.shells <= 0 then
             start_reload()
             return true
@@ -329,59 +544,65 @@ function M.start(send_command, log_event)
         local ray = get_aim_ray(human, pc)
         if ray then
             local best_hit = nil
+            local best_target_id = nil
             local best_kind = nil
             local best_dot = HIT_CONE_DOT
             local best_dist = MAX_RANGE + 1.0
 
+            local coop = type(state.get_coop) == "function" and state.get_coop() or nil
+
             -- 1. Check Neighbor (BP_Sosed_C)
-            local n_ok, neighbor = pcall(FindFirstOf, "BP_Sosed_C")
-            if n_ok and is_valid(neighbor) then
+            local neighbor = find_neighbor(human, coop)
+            if is_valid(neighbor) then
                 local lok, nloc = pcall(function() return neighbor:K2_GetActorLocation() end)
                 if lok and nloc then
                     local dot, dist = dot_target(ray, nloc)
                     if dot and dot >= HIT_CONE_DOT and dist < best_dist then
-                        best_dot, best_dist, best_hit, best_kind = dot, dist, neighbor, "neighbor"
-                        slog("INFO", "Shotgun hit Neighbor dist=" .. string.format("%.1f", dist) .. " dot=" .. string.format("%.3f", dot))
+                        best_dot, best_dist, best_hit, best_target_id, best_kind = dot, dist, neighbor, nil, "neighbor"
                     end
                 end
             end
 
-            -- 2. Check remote co-op player meshes (SkeletalMeshActor)
-            if type(FindAllOf) == "function" then
-                local s_ok, actors = pcall(FindAllOf, "SkeletalMeshActor")
-                if s_ok and type(actors) == "table" then
-                    for _, actor in ipairs(actors) do
-                        if is_valid(actor) and actor ~= human then
-                            local lok, aloc = pcall(function() return actor:K2_GetActorLocation() end)
-                            if lok and aloc then
-                                local dot, dist = dot_target(ray, aloc)
-                                if dot and dot >= HIT_CONE_DOT and dist < best_dist then
-                                    best_dot, best_dist, best_hit, best_kind = dot, dist, actor, "player"
-                                    slog("INFO", "Shotgun hit remote player dist=" .. string.format("%.1f", dist) .. " dot=" .. string.format("%.3f", dot))
-                                end
+            -- 2. Check live co-op remote players directly via coop.motion
+            if coop and coop.matching_map and type(coop.motion) == "table" then
+                local me = coop.replica and coop.replica.me or nil
+                for id, track in pairs(coop.motion) do
+                    if id ~= "0" and id ~= me and type(track) == "table" and not track.cut then
+                        local p = track.draw or (type(track.samples) == "table" and track.samples[#track.samples])
+                        if type(p) == "table" and type(p.x) == "number" and type(p.y) == "number" and type(p.z) == "number" then
+                            local dot, dist = dot_target(ray, { X = p.x, Y = p.y, Z = p.z })
+                            if dot and dot >= HIT_CONE_DOT and dist < best_dist then
+                                best_dot, best_dist, best_hit, best_target_id, best_kind = dot, dist, nil, id, "player"
                             end
                         end
                     end
                 end
             end
 
-            if best_hit then
-                local dmg = best_dot > 0.985 and 185 or 95
-                if best_kind == "neighbor" then
-                    knockback_actor(best_hit, ray, 980.0, 340.0)
-                    show_hit(dmg >= 185 and ("CRIT -" .. dmg .. "!") or ("-" .. dmg), dmg >= 185 and GOLD or WHITE)
-                else
-                    knockback_actor(best_hit, ray, 780.0, 280.0)
-                    show_hit("PLAYER -" .. dmg, dmg >= 185 and GOLD or WHITE)
-                    if type(send_command) == "function" then
-                        local n_ok2, name = pcall(function() return best_hit:GetFullName() end)
-                        pcall(send_command, "shotgun_hit", {
-                            target_kind = "player",
-                            damage = dmg,
-                            fx = ray.fx, fy = ray.fy,
-                            target_name = n_ok2 and tostring(name) or "",
-                        })
-                    end
+            if best_kind == "neighbor" and best_hit then
+                local dmg = best_dot > 0.997 and 185 or 95
+                local launched, teleported, state_reset = knockback_neighbor(best_hit, ray)
+                show_hit(dmg >= 185 and ("CRIT -" .. dmg .. "!") or ("-" .. dmg), dmg >= 185 and GOLD or WHITE)
+                slog("INFO", "Shotgun hit Neighbor dmg=" .. tostring(dmg)
+                    .. " dist=" .. string.format("%.1f", best_dist)
+                    .. " dot=" .. string.format("%.3f", best_dot)
+                    .. " launch=" .. tostring(launched)
+                    .. " tp=" .. tostring(teleported)
+                    .. " state_reset=" .. tostring(state_reset))
+            elseif best_kind == "player" and best_target_id then
+                local dmg = best_dot > 0.997 and 185 or 95
+                slog("INFO", "Shotgun hit request id=" .. tostring(best_target_id)
+                    .. " dist=" .. string.format("%.1f", best_dist)
+                    .. " dot=" .. string.format("%.3f", best_dot))
+                show_hit(tostring(dmg), GOLD)
+                if type(send_command) == "function" then
+                    pcall(send_command, "shotgun_hit", {
+                        target_kind = "player",
+                        target_id = best_target_id,
+                        damage = dmg,
+                        fx = ray.fx,
+                        fy = ray.fy,
+                    })
                 end
             end
         end
@@ -407,8 +628,34 @@ function M.start(send_command, log_event)
             state.shells = MAX_SHELLS
             slog("INFO", "Pump Shotgun reloaded shells=" .. tostring(state.shells))
         end
-        if not state.ui or not is_valid(state.ui.root) then
-            state.ui = build_overlay(pc)
+        local hud_ok = state.ui and is_valid(state.ui.hud)
+        if hud_ok then
+            local ok_v, still_vis = pcall(function()
+                return state.ui.hud:IsInViewport() and state.ui.hud:IsVisible()
+            end)
+            if ok_v and still_vis ~= true then
+                hud_ok = false
+            end
+        end
+        local ready = allowed(human)
+        local cam = pc.PlayerCameraManager
+        local rot = cam:GetCameraRotation()
+        mount(human,human.Mesh,ready,rot.Yaw,rot.Pitch,not third_person() and cam:GetCameraLocation() or nil,
+            math.max(0,(state.recoil_until-now)/0.25))
+        if ready and now>=state.next_fire and now>=state.reload_until then
+            local ok,held=pcall(function() return pc:IsInputKeyDown({KeyName=FName("LeftMouseButton")}) end)
+            if ok and held then fire() end
+        end
+        if not hud_ok then
+            destroy_ui()
+            if now >= (state.next_hud_retry or 0) then
+                state.next_hud_retry = now + 0.5
+                local should_warn = (now - state.last_hud_warn) >= 2.0
+                state.ui = build_overlay(slog, should_warn)
+                if not state.ui and should_warn then
+                    state.last_hud_warn = now
+                end
+            end
         end
         refresh_ui()
     end
@@ -416,28 +663,37 @@ function M.start(send_command, log_event)
     if not state.started and type(LoopInGameThreadWithDelay) == "function" then
         state.started = true
         pcall(LoopInGameThreadWithDelay, 16, function()
-            pcall(tick)
+            local ok,err = pcall(tick)
+            if not ok and os.clock() >= (state.warn or 0) then
+                state.warn=os.clock()+3
+                slog("WARN",tostring(err))
+            end
             return false
         end)
     end
 
     return {
         toggle = function()
-            local human, pc = get_local_human()
+            local human = get_local_human()
             if not human then
                 slog("INFO", "Secret combo ignored (not in gameplay).")
                 return false
             end
             state.equipped = not state.equipped
             if state.equipped then
-                state.ui = build_overlay(pc)
+                destroy_ui()
+                state.ui = build_overlay(slog, true)
                 slog("INFO", "SECRET UNLOCKED: Fortnite Pump Shotgun equipped!")
                 refresh_ui()
             else
                 destroy_ui()
+                mount(human,human.Mesh,false)
                 slog("INFO", "Pump Shotgun stowed.")
             end
             return state.equipped
+        end,
+        remote = function(actor,on,yaw)
+            mount(actor,actor.SkeletalMeshComponent,on,yaw,0,nil,0)
         end,
         is_equipped = function() return state.equipped end,
         fire = fire,
@@ -446,6 +702,8 @@ function M.start(send_command, log_event)
             return false
         end,
         stow = function()
+            local h=get_local_human()
+            if h then mount(h,h.Mesh,false) end
             state.equipped = false
             destroy_ui()
         end,

@@ -188,7 +188,7 @@ function FindFirstOf(class_name)
     return first_actors[class_name]
 end
 function LoopInGameThreadWithDelay(ms, fn)
-    assert(ms == 16, "Loop delay must be 16ms")
+    assert(ms == 1, "Render once per game frame")
     scheduled_loop = fn
 end
 
@@ -320,6 +320,7 @@ local function make_human(world)
     h._teleported = nil
     h.Camera = cam
     h.Mesh = { RelativeLocation = {X = 0, Y = 0, Z = -90}, RelativeRotation = {Pitch = 0, Yaw = -90, Roll = 0} }
+    h.Mesh.K2_GetComponentLocation = function() return {Z=h._pos.Z + h.Mesh.RelativeLocation.Z * 0.7} end
     h._human_state = 0 -- EHumanState::ES_NORMAL
     h.GetState = function(self) return self._human_state end
     h._double_jump = false
@@ -869,12 +870,28 @@ run_test("keyring_lockers_barrier_cart_sosed_and_goodbye", function()
     assert(obs:find("\"intent\":\"add_keyring\"", 1, true) and obs:find("\"code\":\"Red\"", 1, true),
         "Picking up key must emit add_keyring with code=Red")
 
+    local cart_id = "Act1_Main:BP_Cart_1"
+    rep.objects[cart_id].p.a, rep.objects[cart_id].v = 80, 2
+    rep.replica_seq = 2.5
+    write_replica(dir, 25, rep)
+    step(c, 0.08)
+    step(c, 0.05)
+    assert(cart.CurPos > 0 and cart.CurPos < 80, "Remote cart must interpolate")
+    step(c, 0.10)
+    assert(cart.CurPos == 80, "Cart must arrive at the latest authoritative position")
+    assert(not fs[dir .. "\\observation.json"]:find("cart_claim", 1, true), "Do not echo interpolated movement")
     -- Cart pusher: guest pushes unclaimed cart -> emits cart_claim + cart_push!
     cart.CurPos = 0.45
     step(c, 0.08)
     obs = fs[dir .. "\\observation.json"]
     assert(obs:find("\"intent\":\"cart_claim\"", 1, true) and obs:find("\"intent\":\"cart_push\"", 1, true),
         "Guest cart push must emit cart_claim + cart_push")
+
+    for _, request in ipairs(c.pending_intents) do
+        if request.intent == "cart_push" then
+            assert(request.expected_rev == 3, "The claim advances the cart revision before the push")
+        end
+    end
 
     -- Clean host_left goodbye stops loop immediately with reason!
     rep.goodbye = "host_left"
@@ -1017,6 +1034,151 @@ run_test("verifier_regressions_umbrella_train_barrier_cash_reset_catch", functio
     assert(obs:find("\"reason\":\"fall\"", 1, true), "Void fall (z < -5000) must emit request_catch reason=fall")
 end)
 
+run_test("natural_catch_preserves_native_respawn_and_reacquires_neighbor", function()
+    local dir, me = "C:\\runtime", "76561198000000001"
+    local world = make_world("Act1_Main")
+    local human = make_human(world)
+    human.CharacterMovement = {
+        IsValid = function() return true end,
+        IsMovingOnGround = function() return human._grounded end,
+    }
+    human._grounded = true
+    local old = make_actor(world, "BP_Sosed_C", "old", 0, 0, 0, 0)
+    first_actors.BP_Human_C, first_actors.BP_Sosed_C = human, old
+    local state = {token="catch", me=me, map="Act1_Main", epoch=1, ts=time_val,
+        players={}, objects={}, flags={}, acks={}}
+    write_replica(dir, 1, state)
+    local c = start_session(dir, "catch")
+    step(c, 0.08)
+    assert(c.neighbor == old, "The original Neighbor must be tracked")
+    human._human_state, human._grounded = 3, false
+    step(c, 0.08)
+    state.recoveries = {[me]={seq=1, reason="neighbor", spawn={x=500,y=0,z=30,a=0}}}
+    state.ts = time_val
+    write_replica(dir, 2, state)
+    step(c, 0.08)
+    assert(not human._teleported and not c.last_recovery_seq, "A pending catch must wait for stock death to finish")
+
+    old._valid = false
+    first_actors.BP_Sosed_C = make_actor(make_world("Act1_Main"), "BP_Sosed_C", "stale world", 0, 0, 0, 0)
+    local replacement = make_actor(world, "BP_Sosed_C", "replacement", 100, 0, 0, 0)
+    world_actors.Sosed = {first_actors.BP_Sosed_C, replacement}
+    human._human_state, human._pos.X = 0, 240
+    step(c, 0.5)
+    assert(c.neighbor == replacement, "Resolve the current-world replacement promptly")
+    assert(not human._teleported and not c.last_recovery_seq, "Wait until the stock pawn is grounded")
+    human._grounded = true
+    step(c, 0.08)
+    assert(not human._teleported and human._pos.X == 240 and c.last_recovery_seq == 1,
+        "A completed stock respawn should be acknowledged at its own position")
+    assert(has_sync_log("native_neighbor_respawn"))
+    assert((fs[dir .. "\\observation.json"] or ""):find('"intent":"ack_recovery"', 1, true))
+    step(c, 0.08)
+    assert(c.neighbor == replacement, "Keep tracking the respawned Neighbor after acknowledging the catch")
+end)
+
+run_test("lost_world_rebinds_controller_without_respawning_guest", function()
+    local dir="C:\\runtime"
+    local world=make_world("Act1_Main")
+    local stale=make_human(world)
+    first_actors.BP_Human_C=stale
+    write_replica(dir,1,{token="abc",guest=true,me="76561198000000001",map="Act1_Main",
+        epoch=1,ts=time_val,players={},objects={},flags={},acks={}})
+    local c=start_session(dir,"abc")
+    step(c,0.08)
+    assert(c.matching_map and math.abs(c.mesh_lift+63)<0.001)
+    c.placed=true
+    stale._world=nil
+    step(c,0.08)
+    assert(not c.matching_map and not c.human)
+    local replacement=make_human(world)
+    replacement.IsA=function() return true end
+    replacement._pc.K2_GetPawn=function() return replacement end
+    replacement._pc.GetWorld=function() return world end
+    world_actors.PlayerController={replacement._pc}
+    world._valid=false
+    local prev=c.pose_seq
+    step(c,0.3)
+    assert(c.human==replacement and c.matching_map and c.placed and c.pose_seq>prev)
+    replacement._world=nil
+    replacement._pc.GetWorld=function() return nil end
+    replacement._pc.GetFullName=function() return "PlayerController /Game/Maps/Act1/Act1_Main.Act1_Main:PersistentLevel.PC" end
+    replacement.GetOuter=function() return {GetAddress=function() return 7 end,GetOuter=function() return world end} end
+    prev=c.pose_seq
+    step(c,0.3)
+    assert(c.matching_map and c.pose_seq>prev and c.placed)
+    coop.shutdown()
+    assert(not coop.current)
+end)
+
+run_test("guest_exact_spawn_once_without_indexed_props", function()
+    local dir = "C:\\runtime"
+    local h = make_human(make_world("Act1_Main"))
+    first_actors.BP_Human_C = h
+    local attempts, teleport = 0, h.K2_TeleportTo
+    h.K2_TeleportTo = function(self, p, r)
+        attempts = attempts + 1
+        if attempts == 1 then return false end
+        if attempts == 2 then return true end -- success without moving
+        return teleport(self,p,r)
+    end
+    local s = {token="abc",guest=true,me="76561198000000001",map="Act1_Main",
+        epoch=1,ts=time_val,players={},objects={},flags={},acks={},
+        checkpoint={x=65,y=10,z=20,a=73},barrier={state="waiting"}}
+    write_replica(dir,1,s)
+    local c = start_session(dir,"abc")
+    for _=1,6 do step(c,0.08) end
+    assert(attempts==0 and not c.placed)
+    s.barrier=nil
+    write_replica(dir,2,s)
+    for _=1,8 do step(c,0.08) end
+    assert(attempts==2 and not c.placed)
+    for _=1,8 do step(c,0.08) end
+    assert(attempts==3 and c.placed and h._pos.X==65 and h._pos.Y==10 and h._pos.Z==20 and h._rot.Yaw==73)
+    h._pos.X=999
+    for _=1,12 do step(c,0.08) end
+    assert(attempts==3 and h._pos.X==999)
+end)
+
+run_test("guest_motion_spacing_and_stall", function()
+    local dir, peer = "C:\\runtime", "76561198000000002"
+    local world=make_world("Act1_Main")
+    first_actors.BP_Human_C=make_human(world)
+    write_replica(dir,1,{token="abc",me="76561198000000001",guest=true,map="Act1_Main",
+        epoch=1,ts=time_val,players={},objects={},flags={},acks={}})
+    local c=start_session(dir,"abc")
+    step(c,0.08)
+    local actor=make_actor(world,"SkeletalMeshActor","test",0,0,0,0)
+    for seq=1,6 do
+        if seq==2 then c.avatars[peer]=actor end
+        fs[c.motion_path]="abc Act1_Main 1 "..seq.." "..(seq*2).."\n"..peer.." "..(seq*20).." 0 5 0 0\n"
+        step(c,seq%2==0 and 0.091 or 0.037)
+    end
+    local samples=c.motion[peer].samples
+    assert(#samples==6)
+    local gap=samples[6].t-samples[5].t
+    assert(gap>0.058 and gap<0.073,tostring(gap)..' source '..tostring(samples[6].source_seq)..' teleport '..tostring(c.motion[peer].teleport))
+    local x=actor._pos.X
+    step(c,0.008)
+    assert(actor._pos.X>x and actor._pos.X<120)
+    for _=1,60 do step(c,0.01) end
+    assert(math.abs(actor._pos.X-120)<0.2 and not c.motion[peer].running)
+end)
+
+run_test("guest_joins_host_basement_even_during_local_intro", function()
+    local dir = "C:\\runtime"
+    local human = make_human(make_world("Act1_Main"))
+    human._cut = true
+    first_actors["BP_Human_C"] = human
+    local path = "/Game/Maps/Act1_Basement/Act1_Basement_Main"
+    write_replica(dir,1,{token="abc",guest=true,map="Act1_Basement_Main",path=path,
+        epoch=1,ts=time_val,players={},flags={},objects={},acks={}})
+    local c = start_session(dir, "abc")
+    for _=1,25 do step(c,0.08) end
+    assert(#open_level_calls==1 and open_level_calls[1]==path)
+    assert(not c.matching_map and not fs[c.pose_path])
+end)
+
 run_test("personal_recovery_retry_and_remote_respawn_snap", function()
     local dir, me, peer = "C:\\runtime", "76561198000000001", "76561198000000002"
     local human = make_human(make_world("Act1_Main"))
@@ -1087,7 +1249,112 @@ run_test("windows_motion_emotes_and_timeout", function()
     assert(heard==0 and played==c.clips.idle and avatar._pos.Z==5+c.mesh_lift)
     motion(5,"")
     assert(not c.motion[peer].emote)
+    local worn
+    c.emotes.stock=function() return {} end
+    c.emotes.wear=function(_,id) worn=id end
+    motion(6," 1 5")
+    assert(worn==5 and c.motion[peer].emote==1 and played==c.clips.KP_BillyBounce)
+    motion(7," 0 2")
+    assert(worn==2 and not c.motion[peer].emote)
+    motion(8," 1 7")
+    assert(c.motion_seq==8 and worn==7)
+    motion(9," 1 8")
+    assert(c.motion_seq==8 and worn==7)
+    motion(10,"")
+    assert(worn==0)
     coop._sys.play_dance=previous
+end)
+
+run_test("Cumulative replica changes retain untouched objects across skipped updates", function()
+    local dir = "delta"
+    local c = start_session(dir, "delta")
+    local function send(seq, base, objects)
+        write_replica(dir, seq, {token="delta", ts=time_val, map="Main_Level", epoch=1,
+            replica_seq=seq, replica_base=base, objects=objects, players={}, flags={}, acks={}})
+        step(c, 0.1)
+    end
+    send(1, nil, {a={v=1}, b={v=2}})
+    send(3, 1, {a={v=3}})
+    assert(c.replica.objects.a.v == 3 and c.replica.objects.b.v == 2)
+    send(4, 2, {a={v=4}})
+    assert(c.replica.objects.a.v == 3 and not c.full_replica)
+    send(5, nil, {a={v=5}})
+    assert(c.replica.objects.a.v == 5 and not c.replica.objects.b)
+end)
+
+run_test("Act1 car crash exits via native lighting cleanup before recovery", function()
+    local world = make_world("Act1_Main")
+    local h = make_human(world)
+    first_actors.BP_Human_C = h
+    local c = start_session("crash", "abc")
+    write_replica("crash",1,{token="abc", me="76561198000000001",guest=false,map="Act1_Main",
+        epoch=1, ts=time_val, players={}, flags={}, objects={}, acks={}})
+    step(c)
+    local level = make_actor(world, "LevelStreamingKismet", "CarCrash",0,0,0,0)
+    local visible, calls = true, 0
+    level.IsLevelVisible = function() return visible end
+    c.gameplay_statics = {IsValid=function() return true end, GetStreamingLevel=function(_,_,k)
+        assert(k=="CarCrash")
+        return level
+    end}
+    c.act = make_actor(world, "BP_Act1_C", "Act",0,0,0,0)
+    c.act.FinishCarCrash = function()
+        calls, visible, h._pos.Z = calls+1, false, 178
+    end
+    step(c,1.1)
+    h._cut = true
+    h._pos.Z = -5607
+    step(c,2.1)
+    assert(calls==0)
+    h._cut = false
+    step(c,0.2)
+    assert(calls==0 and not c.catch_active)
+    step(c,2.1)
+    assert(calls==1 and h._pos.Z==178 and not has_sync_log("natural_catch"))
+    h._pos.Z = -6000
+    step(c,0.2)
+    assert(c.catch_active and has_sync_log("natural_catch"))
+end)
+
+run_test("Act1 demo watchdog and guest native day mode respect cutscenes", function()
+    local world = make_world("Act1_Main")
+    local h = make_human(world)
+    first_actors.BP_Human_C = h
+    local c = start_session("day", "abc")
+    write_replica("day",1,{token="abc", me="76561198000000001",guest=true,map="Act1_Main",
+        epoch=1, ts=time_val, players={}, flags={DayNight=true}, objects={}, acks={}})
+    step(c)
+    local n = make_actor(world, "BP_Sosed_C", "Neighbor", 0,0,0,0)
+    local act = make_actor(world, "BP_Act1_C", "Act", 0,0,0,0)
+    local gm = make_actor(world, "BP_GameMode_C", "Mode", 0,0,0,0)
+    c.act, c.neighbor = act, n
+    local mode, changes, finishes = 1, 0, 0
+    gm.GetDayMode = function() return mode end
+    gm.IsRandomDayMode = function() return false end
+    gm.SetDayMode = function(_,v) mode, changes = v, changes+1 end
+    c.gameplay_statics = {IsValid=function() return true end, GetGameMode=function() return gm end}
+    n.bHidden, n.GetState = true, function() return 3 end
+    act.bFinishCarCrash = false
+    act.FinishCarCrash = function() finishes = finishes+1; act.bFinishCarCrash = true end
+    h._cut = true
+    step(c,4)
+    assert(changes==0 and finishes==0)
+    h._cut = false
+    step(c,0.2)
+    assert(mode==3 and changes==1 and finishes==0)
+    step(c,3.2)
+    step(c,1.2)
+    assert(finishes==1 and changes==1)
+end)
+
+run_test("Missing replica reports health and closes once after timeout", function()
+    local c = start_session("timeout", "timeout")
+    assert(not step(c))
+    assert(not step(c, 11))
+    assert(has_sync_log("runtime_health"))
+    assert(#stop_reasons == 0)
+    assert(step(c, 50))
+    assert(#stop_reasons == 1 and stop_reasons[1] == "replica_timeout")
 end)
 
 print("ALL " .. tostring(passed) .. " COOP_SYNC_MOCK TESTS PASSED")

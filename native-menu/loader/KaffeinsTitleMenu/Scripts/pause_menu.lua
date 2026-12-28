@@ -56,6 +56,7 @@ function M.start(ui)
         return ok and type(list) == "table" and list or {}
     end
     local function active_pause()
+        if ui.paused and not ui.paused() then return end
         for _, widget in ipairs(objects("BPW_MenuPause_C")) do
             if yes(widget, "IsInViewport") and yes(widget, "IsVisible") then
                 local ok, pc = call(widget, "GetOwningPlayer")
@@ -444,6 +445,9 @@ function M.start(ui)
     end
     local function poll()
         local widget, pc = active_pause()
+        -- Travel can dispose of the whole widget tree between polls. Its
+        -- child wrappers must never be dereferenced once the owner is gone.
+        if record and not valid(record.widget) then record = nil end
         if record and not same(widget, record.widget) then detach() end
         if not valid(widget) then return end
         if not record then

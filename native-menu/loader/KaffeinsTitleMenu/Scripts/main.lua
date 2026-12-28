@@ -284,6 +284,21 @@ local function json_encode(val)
     if t == "string" then return json_escape(val) end
     if t == "table" then
         local parts = {}
+        -- The bridge distinguishes arrays of interaction requests from objects.
+        if val[1] ~= nil then
+            local count = 0
+            for key in pairs(val) do
+                if type(key) ~= "number" or key < 1 or key > #val or key % 1 ~= 0 then
+                    count = -1
+                    break
+                end
+                count = count + 1
+            end
+            if count == #val then
+                for i = 1, count do parts[i] = json_encode(val[i]) end
+                return "[" .. table.concat(parts, ",") .. "]"
+            end
+        end
         for k, v in pairs(val) do
             parts[#parts + 1] = json_escape(k) .. ":" .. json_encode(v)
         end
@@ -427,7 +442,7 @@ local function read_bridge_state()
         end
         if bridge_state and loaded.pid ~= bridge_state.pid then
             log_event("INFO", "bridge.state", "Bridge PID changed old=" .. tostring(bridge_state.pid) .. " new=" .. tostring(loaded.pid))
-            sent_seq, last_launch_seq = 0, 0
+            sent_seq, last_launch_seq, last_disconnect_seq = 0, 0, 0
         end
         bridge_state = loaded
         if type(loaded.last_command_id) == "number" and loaded.last_command_id > command_seq then
@@ -613,11 +628,24 @@ local function find_target()
     return nil, "the active title's stock VerticalBox was not found"
 end
 
+local function at_title(pc)
+    return valid(pc) and (pc:GetFullName() or ""):find("/Game/Maps/Start.Start:", 1, true) ~= nil
+end
+local cached_controller
 local function get_player_controller()
+    local function live(pc, fresh)
+        if not valid(pc) then return false end
+        local world = pc:GetWorld()
+        if not pc:IsLocalPlayerController() then return false end
+        if world and world:GetAddress() ~= 0 then return true end
+        return fresh and (at_title(pc) or valid(pc:K2_GetPawn()))
+    end
+    if live(cached_controller) then return cached_controller end
+    cached_controller = nil
     local ok, pcs = pcall(FindAllOf, "PlayerController")
     if ok and type(pcs) == "table" then
         for _, pc in ipairs(pcs) do
-            if valid(pc) then return pc end
+            if live(pc, true) then cached_controller = pc; return pc end
         end
     end
     return nil
@@ -683,12 +711,6 @@ local function sample_stock_label_slot(title)
         type(v_align) == "number" and v_align or 2
 end
 
-local function try_sync_properties(widget)
-    if not valid(widget) or failure_counts["__no_sync_props"] then return end
-    local ok = pcall(function() return widget["SynchronizeProperties"](widget) end)
-    if not ok then failure_counts["__no_sync_props"] = true end
-end
-
 -- Exact Hello Neighbor font copy: sets typed fields (proven on UE4SS 4.20) AND pushes to Slate via SetFont!
 local function apply_stock_font(label, title, size_override)
     local font = property(label, "Font")
@@ -721,7 +743,6 @@ local function apply_stock_font(label, title, size_override)
         local sh_col = property(stock, "ShadowColorAndOpacity")
         if sh_col ~= nil then method(label, "SetShadowColorAndOpacity", sh_col) end
     end
-    try_sync_properties(label)
     method(label, "SetVisibility", 3)
 end
 
@@ -1031,7 +1052,6 @@ local function build_hn_button_row(outer, title, text_value, font_size, left_pad
                 if fg_col ~= nil then
                     pcall(function() fg_col.R = 1; fg_col.G = 1; fg_col.B = 1; fg_col.A = 1 end)
                 end
-                try_sync_properties(textbox)
                 method(textbox, "SetVisibility", 0)
 
                 textbox_box = construct("/Script/UMG.SizeBox", outer)
@@ -1105,6 +1125,8 @@ local function build_hn_button_row(outer, title, text_value, font_size, left_pad
 end
 
 -- Execute Unreal level travel when a multiplayer match starts
+-- Reuse the module so a rejoin retires the previous session's tick loop.
+local coop_runtime
 local function launch_steam_coop(cmd)
     if (cmd.expires or 0) <= os.time() or type(cmd.token) ~= "string"
         or type(cmd.map) ~= "string" or not cmd.map:match("^/Game/Maps/[%w_/]+$") then
@@ -1114,7 +1136,8 @@ local function launch_steam_coop(cmd)
     end
     local info = type(debug) == "table" and type(debug.getinfo) == "function" and debug.getinfo(1, "S")
     local folder = info and info.source:match("^@(.+[/\\])")
-    local loaded, coop = pcall(dofile, (folder or "") .. "coop.lua")
+    local loaded, coop = coop_runtime ~= nil, coop_runtime
+    if not loaded then loaded, coop = pcall(dofile, (folder or "") .. "coop.lua") end
     if not loaded then
         log_event("WARN", "coop.launch", "dofile coop.lua failed: " .. tostring(coop))
         loaded, coop = pcall(require, "coop")
@@ -1128,6 +1151,9 @@ local function launch_steam_coop(cmd)
         send_bridge_command("steam_failed")
         return
     end
+    disconnect_return_pending, disconnect_notice = false, nil
+    cached_controller = nil
+    coop_runtime = coop
     log_event("INFO", "coop.launch", "Starting Steam co-op map=" .. tostring(cmd.map) .. " runtime=" .. BRIDGE_RUNTIME)
     local started, start_err = safe_call("coop.start", coop.start, BRIDGE_RUNTIME, cmd.token, json_encode, log, function(reason)
         if reason == "host_left" or reason == "kicked" then
@@ -1140,6 +1166,11 @@ local function launch_steam_coop(cmd)
             end
             log_event("INFO", "coop.stop_cb", "Bridge already closing for reason=" .. tostring(reason) .. "; skipping coop_stop.")
             return
+        end
+        if reason == "replica_timeout" then
+            disconnect_notice = "Multiplayer stopped responding. Returned to menu."
+            disconnect_notice_until = os.clock() + 12
+            disconnect_return_pending = true
         end
         send_bridge_command("coop_stop")
     end, log_event, emotes)
@@ -1160,7 +1191,7 @@ local function execute_launch_command(cmd)
     last_launch_seq = cmd.seq
     if cmd.transport == "coop" then
         launch_steam_coop(cmd)
-        return
+        return true
     end
     local steam = cmd.transport == "steam"
     if steam and (cmd.expires or 0) <= os.time() then return end
@@ -2317,7 +2348,17 @@ local function poll_tick(record)
         if record.open and loaded and os.time() - (loaded.ts or 0) > 6 then
             ensure_bridge_running_async()
         elseif record.open and loaded then
-            if loaded.launch_command then execute_launch_command(loaded.launch_command) end
+            if not loaded.launch_command and not loaded.coop_active and loaded.protected_session
+                and loaded.protected_session ~= "" and record.released_session ~= loaded.protected_session then
+                record.released_session = loaded.protected_session
+                send_bridge_command("coop_title", {token=loaded.protected_session})
+            end
+            if loaded.launch_command and execute_launch_command(loaded.launch_command) then
+                -- Retire the poll while the title widgets still belong to this world.
+                -- A delayed hover read after OpenLevel can access a freed UWidget.
+                if coop_runtime and coop_runtime.current then detach() end
+                return
+            end
             record.needs_refresh = true
         end
     end
@@ -2546,8 +2587,19 @@ local function attach()
     start_poll(record)
     log("Interactive Kaffeins Patches native title menu attached.")
 
-    -- Start the bridge after the widgets are visible.
-    read_bridge_state()
+    -- Returning via the stock menu can destroy the pawn before coop.lua
+    -- observes Start. Close the lobby here as well as on normal disconnect.
+    local state = read_bridge_state()
+    disconnect_return_pending = false
+    -- A disconnect can leave the old world running until Unreal returns to
+    -- the title. Keep slots isolated through that world's final autosave.
+    if state and state.protected_session and state.protected_session ~= "" and not state.launch_command then
+        send_bridge_command("coop_title", {token=state.protected_session})
+    end
+    if coop_runtime and coop_runtime.current then
+        coop_runtime.shutdown()
+        if state and state.coop_active then send_bridge_command("coop_stop") end
+    end
     ensure_bridge_running_async()
     local system = class_object("/Script/Engine.Default__KismetSystemLibrary")
     local has_line, command_line = method(system, "GetCommandLine")
@@ -2630,7 +2682,13 @@ local function build_pause_row(outer, widget, text)
     end
     local button, label = allocate("Button"), allocate("TextBlock")
     if not button or not label or not pause_text(label, text) then return nil end
-    apply_stock_font(label, widget, 32)
+    -- Fresh pause widgets can be absent from UE4SS's validity cache.
+    -- Use the reflected setter without probing unregistered Slate methods.
+    local font = property(label, "Font")
+    if font then
+        font.Size = 32
+        method(label, "SetFont", font)
+    end
     method(button, "SetBackgroundColor", {R=0, G=0, B=0, A=0})
     method(button, "SetVisibility", 0)
     pcall(function() button.IsFocusable = false end)
@@ -2645,8 +2703,10 @@ if not _G.KAFFEINS_DISABLE_BRIDGE_SPAWN and type(LoopInGameThreadWithDelay) == "
     if not emote_ok then emote_ok, module = pcall(require, "emotes") end
     if emote_ok and type(module) == "table" then
         local ok, instance = safe_call("emotes.start", module.start, BRIDGE_RUNTIME, log_event, function(dir)
-            if pause_nav and not current then pause_nav(dir) end
-        end)
+            if current then return end
+            if pause_nav and pause_nav(dir) then return end
+            if dir=="click" and shotgun then shotgun.fire() end
+        end, get_player_controller)
         if ok then emotes = instance end
     else
         log_event("WARN", "emotes.load", "Emote wheel unavailable.")
@@ -2654,7 +2714,7 @@ if not _G.KAFFEINS_DISABLE_BRIDGE_SPAWN and type(LoopInGameThreadWithDelay) == "
     local tp_ok, tp_mod = pcall(dofile, (folder or "") .. "third_person.lua")
     if not tp_ok then tp_ok, tp_mod = pcall(require, "third_person") end
     if tp_ok and type(tp_mod) == "table" and type(tp_mod.start) == "function" then
-        local ok, instance = safe_call("third_person.start", tp_mod.start, log_event)
+        local ok, instance = safe_call("third_person.start", tp_mod.start, log_event, emotes and emotes.face, get_player_controller)
         if ok then third_person = instance end
     else
         log_event("WARN", "third_person.load", "3rd person module unavailable.")
@@ -2662,8 +2722,15 @@ if not _G.KAFFEINS_DISABLE_BRIDGE_SPAWN and type(LoopInGameThreadWithDelay) == "
     local sg_ok, sg_mod = pcall(dofile, (folder or "") .. "pump_shotgun.lua")
     if not sg_ok then sg_ok, sg_mod = pcall(require, "pump_shotgun") end
     if sg_ok and type(sg_mod) == "table" and type(sg_mod.start) == "function" then
-        local ok, instance = safe_call("pump_shotgun.start", sg_mod.start, send_bridge_command, log_event)
-        if ok then shotgun = instance end
+        local ok, instance = safe_call("pump_shotgun.start", sg_mod.start, send_bridge_command, log_event, function()
+            return coop_runtime and coop_runtime.current or nil
+        end, get_player_controller, function()
+            return current ~= nil or (emotes and emotes.busy())
+        end, function() return third_person and third_person.is_enabled() end)
+        if ok then
+            shotgun = instance
+            if emotes then emotes.pump = instance end
+        end
     else
         log_event("WARN", "pump_shotgun.load", "Pump shotgun module unavailable.")
     end
@@ -2672,9 +2739,17 @@ if not _G.KAFFEINS_DISABLE_BRIDGE_SPAWN and type(LoopInGameThreadWithDelay) == "
     if loaded and type(pause) == "table" and type(pause.start) == "function" then
         local started, input = safe_call("pause.start", pause.start, {
             method = method, property = property, valid = valid, class_object = class_object,
+            paused = function()
+                local pc = get_player_controller()
+                if not pc then return false end
+                local ok, paused = method(class_object("/Script/Engine.Default__GameplayStatics"), "IsGamePaused", pc)
+                return not ok or paused
+            end,
             build_row = build_pause_row,
             add_row = function(panel, child) return pause_child(panel, "AddChildToVerticalBox", child) end,
-            bind = bind_button_click, unbind = unbind_button_click, set_text = pause_text,
+            -- A fresh pause button has no UE4SS validity entry yet. Calling
+            -- IsValid here faults inside UE4SS. Use the existing hover/click path.
+            bind = function() return false end, unbind = function() end, set_text = pause_text,
             get_text = get_text_string,
             log = log, log_event = log_event, report = report_failure,
             enabled = function()
@@ -2724,7 +2799,10 @@ if type(RegisterKeyBind) == "function" and Key then
     bind_nav_key(Key.RIGHT_ARROW or Key.RIGHT, "right", "RIGHT")
     bind_nav_key(Key.RETURN or Key.ENTER, "accept", "ENTER")
     bind_nav_key(Key.ESCAPE or Key.ESC, "back", "ESCAPE")
-    if emotes then bind_nav_key(Key.B, "emote", "B") end
+    if emotes then
+        bind_nav_key(Key.B, "emote", "B")
+        if Key.N then bind_nav_key(Key.N, "skins", "N") end
+    end
     if pause_nav then
         bind_nav_key(Key.TAB, "tab", "TAB")
         bind_nav_key(Key.F6, "respawn", "F6")
@@ -2890,6 +2968,13 @@ if type(RegisterKeyBind) == "function" and Key then
             end)
         end)
         if ok then log("Registered keybind: F5 (3rd Person toggle)") end
+    end
+    if third_person and Key.SPACE then
+        pcall(RegisterKeyBind, Key.SPACE, function()
+            ExecuteInGameThread(function()
+                if not current then safe_call("input.painting_hurdle", third_person.hurdle_painting) end
+            end)
+        end)
     end
     if shotgun and ModifierKey and ModifierKey.CONTROL and ModifierKey.SHIFT and Key.P then
         local ok = pcall(RegisterKeyBind, Key.P, { ModifierKey.CONTROL, ModifierKey.SHIFT }, function()
@@ -3106,40 +3191,44 @@ local function execute_teleport_command(cmd)
     end
 end
 
+-- Teleport triggers are stationary. Cache coordinates, never actor pointers,
+-- and refresh one class at a time as streamed levels become available.
+local zones = {}
 local function find_nearby_gather_zone(pc)
     local px, py, pz = get_local_pawn_location(pc)
     if not px then return nil end
-    local r2 = GATHER_RADIUS * GATHER_RADIUS
-    local best_meta, best_d2 = nil, r2
-    for _, cname in ipairs(GATHER_CLASS_NAMES) do
-        local ok, actors = pcall(FindAllOf, cname)
-        if ok and type(actors) == "table" then
+    local ok, world = method(pc, "GetWorld")
+    if not ok or not valid(world) then return nil end
+    local address, now = world:GetAddress(), os.clock()
+    if zones.world ~= address or zones.controller ~= pc:GetAddress() then
+        zones = {world=address, controller=pc:GetAddress(), index=1, refresh=0, groups={}}
+    end
+    if now >= zones.refresh then
+        local i, group = zones.index, {}
+        local found, actors = pcall(FindAllOf, GATHER_CLASS_NAMES[i])
+        if found and type(actors) == "table" then
             for _, actor in ipairs(actors) do
-                if valid(actor) then
-                    local ax, ay, az = read_actor_location(actor)
-                    if ax then
-                        local dx, dy, dz = ax - px, ay - py, az - pz
-                        local d2 = dx * dx + dy * dy + dz * dz
-                        if d2 <= best_d2 then
-                            local sc_raw = property(actor, "Scene")
-                            local sc_str = nil
-                            if sc_raw ~= nil then
-                                local t_ok, s = method(sc_raw, "ToString")
-                                sc_str = t_ok and s or tostring(sc_raw)
-                            end
-                            local n_ok, a_name = method(actor, "GetName")
-                            local meta = scene_name_to_meta(sc_str, n_ok and a_name or "")
-                            if meta then
-                                best_d2 = d2
-                                best_meta = meta
-                            end
-                        end
-                    end
+                local ax, ay, az = read_actor_location(actor)
+                if ax and actor:GetWorld():GetAddress() == address then
+                    local scene = property(actor, "Scene")
+                    local converted, value = pcall(function() return type(scene) == "string" and scene or scene:ToString() end)
+                    local meta = scene_name_to_meta(converted and value or scene, actor:GetFullName())
+                    if meta then group[#group+1] = {x=ax,y=ay,z=az,meta=meta} end
                 end
             end
         end
+        zones.groups[i] = group
+        zones.index = i % #GATHER_CLASS_NAMES + 1
+        zones.refresh = now + (zones.index == 1 and 30 or 0.35)
     end
-    return best_meta
+    local best, distance = nil, GATHER_RADIUS^2
+    for _, group in pairs(zones.groups) do
+        for _, zone in ipairs(group) do
+            local d = (zone.x-px)^2 + (zone.y-py)^2 + (zone.z-pz)^2
+            if d <= distance then best, distance = zone.meta, d end
+        end
+    end
+    return best
 end
 
 local function register_gather_overlap_hook()
@@ -3192,12 +3281,22 @@ local function register_gather_overlap_hook()
     end
 end
 
-local function return_to_menu_with_notice(pc, reason_msg)
-    update_gather_banner(pc, nil, nil, reason_msg)
+local function return_to_menu_with_notice(pc)
+    if coop_runtime then coop_runtime.shutdown() end
     gather_active_zone = nil
+    if emotes then emotes.cancel() end
     local statics = class_object("/Script/Engine.Default__GameplayStatics")
-    if valid(statics) and valid(pc) and FName ~= nil then
+    if not valid(statics) or not valid(pc) or not FName then return end
+    if at_title(pc) then
+        scheduled_attach()
+        disconnect_return_pending = false
+        return
+    end
+    -- A valid controller may only appear after an in-progress load finishes.
+    if os.clock() >= disconnect_return_pending then
+        disconnect_return_pending = os.clock() + 5
         method(statics, "OpenLevel", pc, FName("/Game/Maps/Start"), true, "")
+        cached_controller = nil
     end
 end
 
@@ -3210,9 +3309,16 @@ local function gather_poll_tick()
     local loaded = read_bridge_state()
     flush_commands()
     local pc = get_player_controller()
+    if coop_runtime and coop_runtime.current and coop_runtime.current.map and pc then
+        if at_title(pc) then
+            coop_runtime.shutdown()
+            if loaded and loaded.coop_active then send_bridge_command("coop_stop") end
+            scheduled_attach()
+        end
+    end
     if disconnect_notice and disconnect_return_pending then
-        disconnect_return_pending = false
-        return_to_menu_with_notice(pc, disconnect_notice)
+        if disconnect_return_pending == true then disconnect_return_pending = 0 end
+        return_to_menu_with_notice(pc)
         return
     end
     local is_coop = loaded and loaded.coop_active == true
@@ -3221,11 +3327,7 @@ local function gather_poll_tick()
         if gather_active_zone then
             gather_active_zone = nil
         end
-        if disconnect_notice and os.clock() <= disconnect_notice_until then
-            update_gather_banner(pc, nil, nil, disconnect_notice)
-        else
-            destroy_gather_ui()
-        end
+        destroy_gather_ui()
         return
     end
     if loaded.teleport_command then

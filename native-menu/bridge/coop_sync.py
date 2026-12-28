@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import math
+import mmap
+import os
 from pathlib import Path
 import re
 import secrets
@@ -17,6 +19,176 @@ LOGGER = logging.getLogger("kaffeins.coop_sync")
 LOGGER.addHandler(logging.NullHandler())
 _MISMATCH_LEVEL = 35
 _THROTTLE: dict[tuple, float] = {}
+
+
+# Let Lua rotate the current frame while the bridge is reading it. The
+# default Windows CRT open denies FILE_SHARE_DELETE, losing moving poses.
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _create = _kernel.CreateFileW
+    _create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    _create.restype = wintypes.HANDLE
+    _kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+
+def _open_frame(path):
+    if os.name != "nt":
+        return path.open("rb")
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING
+    handle = _create(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        _kernel.CloseHandle(handle)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _open_shm_mmap(path: Path, size: int) -> mmap.mmap:
+    if os.name != "nt":
+        with path.open("r+b") as fh:
+            return mmap.mmap(fh.fileno(), size)
+    # GENERIC_READ | GENERIC_WRITE, share read/write/delete, OPEN_EXISTING
+    handle = _create(str(path), 0xC0000000, 7, None, 3, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except OSError:
+        _kernel.CloseHandle(handle)
+        raise
+    try:
+        return mmap.mmap(fd, size)
+    finally:
+        os.close(fd)
+
+
+SHM_SLOT_SIZE = 2048
+SHM_TOTAL_SIZE = SHM_SLOT_SIZE * 2
+
+
+class ShmMotionChannel:
+    """Lock-free 4096-byte A/B double-buffered mmap channel for local motion/pose IPC."""
+
+    def __init__(self, path: Path, tag: str) -> None:
+        self.path = Path(path)
+        self.tag = tag
+        self._prefix = f"!{tag} ".encode("ascii")
+        self._mm: mmap.mmap | None = None
+        self._open()
+
+    @property
+    def active(self) -> bool:
+        return self._mm is not None
+
+    def _open(self) -> None:
+        if not self.path.parent.exists():
+            return
+        try:
+            need_init = not self.path.exists()
+            if not need_init:
+                try:
+                    need_init = self.path.stat().st_size != SHM_TOTAL_SIZE
+                except OSError:
+                    need_init = True
+            if need_init:
+                with self.path.open("wb") as fh:
+                    fh.write(b"\x00" * SHM_TOTAL_SIZE)
+            self._mm = _open_shm_mmap(self.path, SHM_TOTAL_SIZE)
+        except (OSError, ValueError):
+            self.close()
+
+    def clear(self) -> None:
+        if self._mm is None:
+            return
+        try:
+            self._mm.seek(0)
+            self._mm.write(b"\x00" * SHM_TOTAL_SIZE)
+        except (OSError, ValueError):
+            pass
+
+    def write_slot(self, seq: int, payload_bytes: bytes) -> bool:
+        if self._mm is None or type(seq) is not int or seq < 0:
+            return False
+        header = f"!{self.tag} {seq} {len(payload_bytes)}\n".encode("ascii")
+        trailer = f"\n!E {seq}\n".encode("ascii")
+        frame = header + payload_bytes + trailer
+        if len(frame) > SHM_SLOT_SIZE:
+            return False
+        padded = frame + b"\x00" * (SHM_SLOT_SIZE - len(frame))
+        offset = (seq % 2) * SHM_SLOT_SIZE
+        try:
+            self._mm.seek(offset)
+            self._mm.write(padded)
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _parse_slot(self, buf: bytes) -> tuple[int, bytes] | None:
+        if not buf.startswith(self._prefix):
+            return None
+        nl = buf.find(b"\n")
+        if nl <= len(self._prefix) or nl > 64:
+            return None
+        parts = buf[len(self._prefix):nl].split(b" ")
+        if len(parts) != 2:
+            return None
+        seq_b, len_b = parts
+        if not (seq_b.isdigit() and len_b.isdigit() and len(seq_b) <= 16 and len(len_b) <= 5):
+            return None
+        seq = int(seq_b)
+        byte_len = int(len_b)
+        payload_start = nl + 1
+        payload_end = payload_start + byte_len
+        trailer = f"\n!E {seq}\n".encode("ascii")
+        trailer_end = payload_end + len(trailer)
+        if trailer_end > len(buf):
+            return None
+        if buf[payload_end:trailer_end] != trailer:
+            return None
+        return seq, buf[payload_start:payload_end]
+
+    def read_latest(self) -> tuple[int, bytes | None]:
+        if self._mm is None:
+            return 0, None
+        try:
+            self._mm.seek(0)
+            raw = self._mm.read(SHM_TOTAL_SIZE)
+        except (OSError, ValueError):
+            return 0, None
+        if len(raw) != SHM_TOTAL_SIZE:
+            return 0, None
+        best_seq = -1
+        best_payload: bytes | None = None
+        for slot in (raw[:SHM_SLOT_SIZE], raw[SHM_SLOT_SIZE:]):
+            parsed = self._parse_slot(slot)
+            if parsed is not None and parsed[0] > best_seq:
+                best_seq, best_payload = parsed
+        if best_payload is None:
+            return 0, None
+        return best_seq, best_payload
+
+    def close(self) -> None:
+        mm = self._mm
+        self._mm = None
+        if mm is not None:
+            try:
+                mm.close()
+            except (OSError, ValueError):
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _log(level: int, severity: str, msg: str, *args, throttle_key=None, interval: float = 2.0) -> None:
@@ -126,6 +298,7 @@ KEY_NAME_RE = re.compile(
 )
 
 FLAGS = {
+    "DayMorning", "DayNoon", "DayEvening", "DayNight",
     "bFinishCarCrash", "bFinishBigNeighbor", "bFinishBasement",
     "bEndAmusementPark", "bEndHospital", "bAllFound", "HumanFinishedSupermarket",
     "bWatchCutSceneArrive", "bWatchCutSceneNeighbor", "bWatchCutSceneUnpack",
@@ -198,12 +371,16 @@ SYNC_LOG_MAX_BYTES = 2 * 1024 * 1024
 SYNC_READBACK_KINDS = frozenset({
     "door", "lock", "locker", "cupboard", "vent", "tumbler", "trap", "water", "moving", "train", "cart",
 })
+RECOVERY_REASONS = frozenset(("neighbor", "fall", "water", "force_death", "shotgun"))
+ALLOWED_SFX = frozenset(("pump_shotgun",))
+SHOTGUN_KILL_COOLDOWN = 0.65
+SFX_RATE_LIMIT = 0.25
 
 MOTION_HEADER = struct.Struct("<8sQQB")
 MOTION_POSE = struct.Struct("<QffffB")
 
 # Preserved throwing mechanics (#29) + upgraded settle/cap lease (#7)
-THROW_SPEED = 1000
+THROW_SPEED = 650
 THROW_LEASE_SETTLE = 2.0
 THROW_LEASE_MAX = 5.0
 THROW_LEASE = THROW_LEASE_SETTLE  # Backward-compatible alias
@@ -266,11 +443,15 @@ def contact(start, end, target):
     if length < 4:
         return None
     tx, ty, tz = (target[k] - start[k] for k in "xyz")
-    along = (tx * dx + ty * dy + tz * dz) / length
+    # Project onto the horizontal path. A high arc crossing a standing
+    # player's torso can miss when measured against a single center point.
+    horizontal = dx * dx + dy * dy
+    along = ((tx * dx + ty * dy) / horizontal if horizontal >= 4
+             else (tx * dx + ty * dy + tz * dz) / length)
     if along <= 0:
         return None
     along = min(1, along)
-    if math.hypot(tx - along * dx, ty - along * dy) <= 48 and abs(tz - along * dz) <= 66:
+    if math.hypot(tx - along * dx, ty - along * dy) <= 55 and abs(tz - along * dz) <= 90:
         return along
     return None
 
@@ -291,7 +472,7 @@ def decode(packet):
     try:
         stream = zlib.decompressobj()
         raw = stream.decompress(packet[len(HEADER):], 160001)
-        if stream.eof and len(raw) <= 160000:
+        if stream.eof and not stream.unused_data and len(raw) <= 160000:
             obj = json.loads(raw)
             if isinstance(obj, dict):
                 return obj
@@ -434,7 +615,11 @@ def emote_id(value):
     return value if type(value) is int and value in (1, 2) else 0
 
 
-def encode_motion(room, seq, epoch, players, neighbor=None, *, emotes=True):
+def skin_id(value):
+    return value if type(value) is int and 1 <= value <= 7 else 0
+
+
+def encode_motion(room, seq, epoch, players, neighbor=None, *, emotes=True, skins=True, pumps=True, rattical=True):
     payload = bytearray(MOTION_HEADER.pack(bytes.fromhex(room), seq, epoch,
                                             len(players) + (neighbor is not None)))
     for who, player in players.items():
@@ -442,6 +627,12 @@ def encode_motion(room, seq, epoch, players, neighbor=None, *, emotes=True):
         flags = int(player["cut"])
         if emotes and not flags and not player.get("underwater"):
             flags = emote_id(player.get("emote")) << 1
+        if pumps and not flags and player.get("pump") is True:
+            flags |= 64
+        if skins:
+            skin = skin_id(player.get("skin"))
+            if skin != 7 or rattical:
+                flags |= skin << 3
         payload += MOTION_POSE.pack(int(who), p["x"], p["y"], p["z"], p["a"], flags)
     if neighbor is not None:
         p = neighbor
@@ -459,7 +650,7 @@ def decode_motion(data, room):
     players, neighbor = {}, None
     for who, x, y, z, a, flags in MOTION_POSE.iter_unpack(memoryview(data)[MOTION_HEADER.size:]):
         p = dict(x=x, y=y, z=z, a=a)
-        if not position(p) or flags not in (0, 1, 2, 4):
+        if not position(p) or flags & 128 or (flags & 64 and flags & 7) or (flags & 7) not in (0, 1, 2, 4):
             return None
         if who == 0:
             if neighbor is not None or flags:
@@ -469,9 +660,13 @@ def decode_motion(data, room):
             who = str(who)
             if not steam_id(who) or who in players or len(players) >= 16:
                 return None
-            players[who] = dict(p=p, cut=flags == 1)
-            if flags > 1:
-                players[who]["emote"] = flags >> 1
+            players[who] = dict(p=p, cut=bool(flags & 1))
+            if flags & 6:
+                players[who]["emote"] = (flags & 6) >> 1
+            if flags & 56:
+                players[who]["skin"] = flags >> 3 & 7
+            if flags & 64:
+                players[who]["pump"] = True
     return seq, epoch, players, neighbor
 
 
@@ -578,7 +773,8 @@ class World:
         self.rejected_mutations = 0
         self._sample_rejections_at = {}
         self._motion_trace_at = {}
-        self.mods = {"teammate_collision": False}
+        self._shotgun_cooldowns: dict[str, float] = {}
+        self.mods = {"teammate_collision": True}
         self._sync_logger = sync_logger
 
     def _emit_sync(self, event: str, *, req_id=None, obj_id: str = "", before=None, after=None,
@@ -611,6 +807,7 @@ class World:
         self.latched_flags.clear()
         self._sample_rejections_at.clear()
         self._motion_trace_at.clear()
+        self._shotgun_cooldowns.clear()
         self.authored.clear()
         self.held.clear()
         self.flights.clear()
@@ -680,6 +877,7 @@ class World:
         self.recoveries.pop(who, None)
         self.applied_reqs.pop(who, None)
         self.pending_acks.pop(who, None)
+        self._shotgun_cooldowns.pop(who, None)
         for key, flight in list(self.flights.items()):
             if flight["who"] == who:
                 self.end_flight(key, "player_left")
@@ -949,7 +1147,7 @@ class World:
             return pending
         if self.players[target].get("cut") or (self.barrier and self.barrier["state"] == "proceeding"):
             return None
-        if reason not in ("neighbor", "fall", "water", "force_death"):
+        if reason not in RECOVERY_REASONS:
             reason = "neighbor"
         self.held.pop(target, None)
         self.impacts.pop(target, None)
@@ -1109,6 +1307,19 @@ class World:
             rec = self.request_catch(target, reason, now=now)
             if rec is None:
                 return reject("invalid_intent")
+            return self._cache_ack(who, self._make_ack(req_id, True, "ok", obj_id))
+
+        if intent == "shotgun_kill":
+            target = str(args.get("target_id", ""))
+            if not steam_id(target) or target == who or target not in self.players:
+                return reject("invalid_intent")
+            last_shot = self._shotgun_cooldowns.get(who)
+            if last_shot is not None and (now - last_shot) < SHOTGUN_KILL_COOLDOWN:
+                return reject("cooldown")
+            rec = self.request_catch(target, reason="shotgun", now=now)
+            if rec is None:
+                return reject("invalid_intent")
+            self._shotgun_cooldowns[who] = now
             return self._cache_ack(who, self._make_ack(req_id, True, "ok", obj_id))
 
         if intent == "ack_recovery":
@@ -1656,7 +1867,9 @@ class World:
                 if kind in SYNC_READBACK_KINDS:
                     extra["expected"] = _readback_values(old)
                 self._emit_sync("observe_mutate", obj_id=key, before=before_s, after=old["s"], actor=who, extra=extra)
-            if (launching or flying) and fast:
+            # A physical collision can reduce velocity to zero before the
+            # next observation. Sweep the final moving segment of a real throw.
+            if launching or (flying and moved and (fast or distance(start, item["p"]) >= 8)):
                 self.throw_hit(key, who, start, item["p"], now)
         return True
 
@@ -1740,7 +1953,7 @@ def clean_snapshot(data):
             if (steam_id(who) and isinstance(rec, dict) and valid_counter(rec.get("seq"))
                     and position(rec.get("spawn"))):
                 reason = rec.get("reason")
-                if reason not in ("neighbor", "fall", "water", "force_death"):
+                if reason not in RECOVERY_REASONS:
                     reason = "neighbor"
                 dropped = rec.get("dropped")
                 if not isinstance(dropped, list) or len(dropped) > 64:
@@ -1780,6 +1993,7 @@ class Session:
                  password_gate=None):
         self.io, self.host, self.runtime = transport, host, runtime
         self.write, self.serialize = write, serialize
+        self._custom_write = getattr(write, "__name__", "") not in ("publish_coop_frame", "atomic_write")
         self.token = secrets.token_hex(8)
         self.room = "" if host else self.token
         # A diagnostic correlation ID is independent of the room and Lua IPC tokens.
@@ -1799,6 +2013,24 @@ class Session:
         self.output = runtime / "replica.lua"
         self.pose_source = runtime / "pose.json"
         self.pose_output = runtime / "motion.txt"
+        self.motion_shm = (
+            ShmMotionChannel(self.pose_output.parent / "motion.shm", "M")
+            if isinstance(self.pose_output, Path) and self.pose_output.parent.exists()
+            else None
+        )
+        self.pose_shm = (
+            ShmMotionChannel(self.pose_source.parent / "pose.shm", "P")
+            if isinstance(self.pose_source, Path) and self.pose_source.parent.exists()
+            else None
+        )
+        if not self._custom_write:
+            if self.motion_shm is not None:
+                self.motion_shm.clear()
+            if self.pose_shm is not None:
+                self.pose_shm.clear()
+        self._pose_shm_seq = 0
+        self._pose_shm_active = False
+        self._last_motion_tx_at = 0.0
         self.stamps = {}
         self.frame = {}
         self.observed_frame = None
@@ -1806,16 +2038,30 @@ class Session:
         self.accepted = {}
         self.modern = set()
         self.emote_peers = set()
+        self.skin_peers = set()
+        self.rattical_peers = set()
+        self.pump_peers = set()
         self.split_supported = callable(getattr(transport, "send_motion", None))
         self.motion_seq = 0
         self.motion_seqs = {}
         self.motion_generation = 0
         self.pose_frame = None
+        self.last_pose_at = None
+        self.last_motion_at = {}
+        self._motion_fallback = False
+        self._pose_fallback = False
+        self._publish_errors = {}
+        self._frame_errors = {}
+        self._queue_since = {}
+        self._last_resync_at = None
+        self._last_tick = self.start
+        self._max_gap = 0.0
         self.last_motion_view = None
         self.next_motion_heartbeat = 0
         self.last_replica = None
         self.next_replica = 0
         self.replica_generation = 0
+        self._ipc_bases = {}
         self.view_revision = 0
         self.world_sent = {}
         self.object_keys = ()
@@ -1855,6 +2101,8 @@ class Session:
         self._echo_pong: dict[str, int] = {}                   # peer -> ping_ms to echo back
         self._next_ping_at: dict[str, float] = {}
         self.peer_rtt: dict[str, float] = {}
+        self._pending_sfx: list[str] = []
+        self._sfx_rate: dict[str, float] = {}
         if not host:
             self._sync_log("session_start", epoch=0, rev=0, extra={"steam_build": 4340169})
 
@@ -1965,6 +2213,11 @@ class Session:
         return {
             "replica_seq": self.replica_generation,
             "ack_seq": self.ack_seq,
+            "pose_seq": self.pose_obs_seq,
+            "pose_age_ms": None if self.last_pose_at is None else round((now-self.last_pose_at)*1000, 1),
+            "motion_fallback": self._motion_fallback,
+            "pose_fallback": self._pose_fallback,
+            "peak_tick_gap_ms": round(self._max_gap * 1000, 1),
             "obs_age_ms": obs_age_ms,
             "ipc_drops": self.ipc_drops,
             "ipc_stale": self.ipc_stale,
@@ -2025,6 +2278,49 @@ class Session:
         })
         return True, "Requested personal respawn from host."
 
+    def shotgun_kill(self, target_id: str) -> tuple[bool, str]:
+        if not steam_id(target_id) or target_id == self.io.me:
+            return False, "Invalid shotgun target."
+        if not self.host:
+            if target_id not in self.world.players:
+                return False, "Target player is not currently spawned in the act."
+            rec = self.world.request_catch(target_id, reason="shotgun")
+            if rec is None:
+                return False, "Wait for the cutscene or transition to finish."
+            return True, f"Eliminated {self._actor_label(target_id)} with Pump Shotgun."
+        epoch = self.view["epoch"] if self.view else 0
+        self._local_req_seq += 1
+        self._queued_intents.append({
+            "req_id": self._local_req_seq,
+            "obj_id": "",
+            "kind": "",
+            "intent": "shotgun_kill",
+            "args": {"target_id": target_id},
+            "epoch": epoch,
+            "expected_rev": 0,
+        })
+        return True, "Sent Pump Shotgun elimination to host."
+
+    def broadcast_sfx(self, name: str) -> bool:
+        if name not in ALLOWED_SFX:
+            return False
+        if self.host:
+            if not self.room:
+                return False
+            return self.send(self.host, False, sfx=name)
+        sent = False
+        for peer in list(self.last):
+            if self.send(peer, False, sfx=name):
+                sent = True
+        return sent
+
+    def pop_sfx(self) -> list[str]:
+        if not self._pending_sfx:
+            return []
+        items = self._pending_sfx
+        self._pending_sfx = []
+        return items
+
     def team_reset(self) -> tuple[bool, str]:
         if self.host:
             return False, "Only the host can perform a full team reset."
@@ -2079,9 +2375,14 @@ class Session:
                         self.send(self.host, True, goodbye=True, reason=goodbye_reason)
                 else:
                     targets = set(self.last.keys()) | set(getattr(self.io, "peers", ()))
-                    for peer in targets:
+                    for peer in sorted(targets):
                         if steam_id(peer) and peer != self.io.me:
-                            self.send(peer, True, goodbye=True, reason=goodbye_reason)
+                            try:
+                                self.send(peer, True, goodbye=True, reason=goodbye_reason)
+                            except Exception:
+                                # A dead channel must not prevent the remaining
+                                # lobby members from receiving the shutdown.
+                                LOGGER.warning("Could not send co-op goodbye to a peer")
                 if hasattr(self.io, "flush"):
                     self.io.flush()
                 elif hasattr(self.io, "pump"):
@@ -2094,15 +2395,30 @@ class Session:
                     self.io.drop(peer)
         elif hasattr(self.io, "close"):
             self.io.close()
-        for path in (self.output, self.source, self.pose_source, self.pose_output):
+        for shm in (self.motion_shm, self.pose_shm):
+            if shm is not None:
+                shm.close()
+        cleanup_paths = [self.output, self.source, self.pose_source, self.pose_output]
+        if isinstance(self.pose_output, Path):
+            cleanup_paths.append(self.pose_output.parent / "motion.shm")
+        if isinstance(self.pose_source, Path):
+            cleanup_paths.append(self.pose_source.parent / "pose.shm")
+        for path in cleanup_paths:
             try:
                 path.unlink(missing_ok=True)
-            except PermissionError:
+            except OSError:
                 _log(logging.WARNING, "WARN", "Session cleanup deferred reason=permission_error file=%s", path.name)
 
     def send(self, peer, reliable=False, **fields):
         self.seq += 1
-        packet = encode(dict(seq=self.seq, room=self.room or self.token, **fields))
+        try:
+            packet = encode(dict(seq=self.seq, room=self.room or self.token, **fields))
+            if len(packet) > 32768:
+                raise ValueError("wire limit")
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            _log(logging.WARNING, "WARN", "Co-op send rejected peer=%s reason=%s",
+                 self._actor_label(peer), type(exc).__name__, throttle_key=("encode", peer))
+            return False
         # Steam v139 unreliable packets cannot carry a large batch of moving props.
         if self.io.send(peer, packet, reliable or len(packet) > 1100) is False:
             return False
@@ -2136,62 +2452,97 @@ class Session:
                  label, peer in self.modern, self.peer_rtt.get(peer, 0.0), " ".join(summary))
             self._sync_log("session_health", epoch=(self.view or {}).get("epoch", self.world.epoch),
                            rev=self.view_revision if self.host else self.world.revision, actor=peer,
-                           after={**self.ipc_stats(), "split": peer in self.modern, "rates": rates})
+                           after={**self.ipc_stats(), "split": peer in self.modern, "rates": rates,
+                                  "queue_ms": int(1000 * (now - self._queue_since.get(peer, now))),
+                                  "motion_rx_age_ms": int(1000 * (now - self.last_motion_at[peer]))
+                                  if peer in self.last_motion_at else None,
+                                  "chunks_missing": self._rx_chunk["total"] - len(self._rx_chunk["received"])
+                                  if self._rx_chunk else 0})
+        self._max_gap = 0.0
         self.stats.clear()
         self.stats_at = now
 
+    def _frame_fault(self, path, reason):
+        count = self._frame_errors.get(path, 0) + 1
+        self._frame_errors[path] = count
+        _log(logging.WARNING, "WARN", "IPC frame rejected file=%s reason=%s failures=%d",
+             path.name, reason, count, throttle_key=("frame_fault", path.name), interval=5)
+
     def read_local(self, path, limit):
-        """Read local Lua->Python IPC JSON, tolerating .bak atomic swap fallback and tracking obs_seq."""
-        candidates = (path, Path(str(path) + ".bak"))
-        for idx, candidate in enumerate(candidates):
+        """Read a complete matching frame, falling back to the last rotated file."""
+        is_pose = path == self.pose_source
+        for idx, candidate in enumerate((path, Path(str(path) + ".bak"))):
             try:
-                stat = candidate.stat()
-                stamp = (candidate, stat.st_mtime_ns, stat.st_size)
-                if stamp == self.stamps.get(path):
-                    if idx == 0:
+                # Take metadata from the same open handle as the data. A rename
+                # between path.stat() and open() otherwise mislabels the frame.
+                with _open_frame(candidate) as file:
+                    stat = os.fstat(file.fileno())
+                    stamp = (candidate, stat.st_mtime_ns, stat.st_size)
+                    if stamp == self.stamps.get(path):
                         return None
-                    continue
-                if not 1 <= stat.st_size <= limit:
-                    continue
-                with candidate.open("rb") as file:
+                    if not 1 <= stat.st_size <= limit:
+                        self._frame_fault(path, "size")
+                        continue
                     data = file.read(limit + 1)
-                if len(data) > limit:
+                if len(data) != stat.st_size:
+                    self._frame_fault(path, "partial")
                     continue
                 frame = json.loads(data)
-                self.stamps[path] = stamp
-                if isinstance(frame, dict) and frame.get("token") == self.token:
-                    now = time.monotonic()
-                    seq = frame.get("obs_seq")
-                    is_pose = (path == self.pose_source)
-                    if valid_counter(seq) and seq > 0:
-                        prev_seq = self.pose_obs_seq if is_pose else self.ack_seq
-                        if seq <= prev_seq:
-                            return None
-                        if prev_seq > 0 and seq > prev_seq + 1:
-                            self.ipc_drops += (seq - prev_seq - 1)
-                        if is_pose:
-                            self.pose_obs_seq = seq
-                        else:
-                            self.ack_seq = seq
-                    if not is_pose:
-                        self.last_obs_at = now
-                        self.ipc_stale = False
-                        lua_ts = frame.get("lua_ts")
-                        if number(lua_ts, 1e12):
-                            self.last_lua_ts = float(lua_ts)
-                    return frame
-            except (OSError, ValueError, RecursionError):
+            except FileNotFoundError:
                 continue
+            except (OSError, ValueError, RecursionError) as exc:
+                self._frame_fault(path, type(exc).__name__)
+                continue
+            if not isinstance(frame, dict) or frame.get("token") != self.token:
+                continue
+            if not position(frame.get("p")) or not isinstance(frame.get("map"), str) or frame["map"] not in MAPS:
+                self._frame_fault(path, "pose_or_map")
+                continue
+            seq = frame.get("obs_seq")
+            if seq is not None and not valid_counter(seq):
+                self._frame_fault(path, "sequence")
+                continue
+            if seq:
+                previous = self.pose_obs_seq if is_pose else self.ack_seq
+                if seq <= previous:
+                    continue
+                if previous and seq > previous + 1:
+                    self.ipc_drops += seq - previous - 1
+                if is_pose:
+                    self.pose_obs_seq = seq
+                else:
+                    self.ack_seq = seq
+            self.stamps[path] = stamp
+            now = time.monotonic()
+            failures = self._frame_errors.pop(path, 0)
+            if failures or idx or (not is_pose and self.ipc_stale):
+                _log(logging.INFO, "INFO", "IPC read recovered file=%s backup=%s seq=%s failures=%d",
+                     path.name, bool(idx), seq, failures, throttle_key=("read_ok", path.name), interval=5)
+            if is_pose:
+                self.last_pose_at = now
+            else:
+                self.last_obs_at = now
+                self.ipc_stale = False
+                lua_ts = frame.get("lua_ts")
+                if number(lua_ts, 1e12):
+                    self.last_lua_ts = float(lua_ts)
+            return frame
         return None
 
     def publish(self, path, text):
         try:
             self.write(path, text)
-            return True
-        except PermissionError:
-            _log(logging.WARNING, "WARN", "Co-op IPC write deferred file=%s",
-                 path.name, throttle_key=("replica_perm", path.name), interval=5.0)
+        except OSError as exc:
+            count = self._publish_errors.get(path, 0) + 1
+            self._publish_errors[path] = count
+            _log(logging.WARNING, "WARN", "IPC write deferred file=%s errno=%s consecutive=%d",
+                 path.name, exc.errno, count, throttle_key=("replica_write", path.name), interval=5)
             return False
+        failures = self._publish_errors.pop(path, 0)
+        if failures:
+            _log(logging.INFO, "INFO", "IPC write recovered file=%s failures=%d",
+                 path.name, failures, throttle_key=("write_ok", path.name), interval=5)
+        return True
 
     def reset_peer(self, peer):
         self.seqs.pop(peer, None)
@@ -2199,12 +2550,18 @@ class Session:
         self.world_sent.pop(peer, None)
         self._chunk_plan.pop(peer, None)
         self.motion_seqs.pop(peer, None)
+        self.last_motion_at.pop(peer, None)
+        self._queue_since.pop(peer, None)
         self.modern.discard(peer)
         self.emote_peers.discard(peer)
+        self.skin_peers.discard(peer)
+        self.rattical_peers.discard(peer)
+        self.pump_peers.discard(peer)
         self._pending_ping.pop(peer, None)
         self._echo_pong.pop(peer, None)
         self._next_ping_at.pop(peer, None)
         self.peer_rtt.pop(peer, None)
+        self._sfx_rate.pop(peer, None)
 
     def _handle_ping_pong(self, peer, msg, now):
         ping_ms = msg.get("ping_ms")
@@ -2275,6 +2632,12 @@ class Session:
                 self.accepted[peer] = room
                 if self.split_supported and msg.get("motion") is True:
                     self.modern.add(peer)
+                    if msg.get("pumps") is True:
+                        self.pump_peers.add(peer)
+                    if msg.get("skins") is True:
+                        self.skin_peers.add(peer)
+                        if msg.get("rattical") is True:
+                            self.rattical_peers.add(peer)
                     if msg.get("emotes") is True:
                         self.emote_peers.add(peer)
             self.io.pending.pop(peer, None)
@@ -2285,7 +2648,8 @@ class Session:
                 self._sync_log("peer_join", epoch=self.world.epoch, rev=self.world.revision, actor=peer,
                                after={"split": peer in self.modern})
             self.send(peer, True, welcome=room, motion=peer in self.modern,
-                      emotes=peer in self.emote_peers, trace_id=self.trace_id)
+                      emotes=peer in self.emote_peers, skins=peer in self.skin_peers, pumps=peer in self.pump_peers,
+                      rattical=peer in self.rattical_peers, trace_id=self.trace_id)
             return
         if self.host:
             if peer != self.host:
@@ -2300,6 +2664,12 @@ class Session:
                 if first:
                     if self.split_supported and msg.get("motion") is True:
                         self.modern.add(peer)
+                        if msg.get("pumps") is True:
+                            self.pump_peers.add(peer)
+                        if msg.get("skins") is True:
+                            self.skin_peers.add(peer)
+                            if msg.get("rattical") is True:
+                                self.rattical_peers.add(peer)
                         if msg.get("emotes") is True:
                             self.emote_peers.add(peer)
                     _log(logging.INFO, "INFO", "Host welcome received split=%s", peer in self.modern)
@@ -2336,6 +2706,19 @@ class Session:
             self.reset_peer(peer)
             if self.password_gate:
                 self.password_gate.drop(peer)
+            return
+
+        sfx = msg.get("sfx")
+        if sfx in ALLOWED_SFX:
+            last_sfx = self._sfx_rate.get(peer)
+            if last_sfx is None or (now - last_sfx) >= SFX_RATE_LIMIT:
+                self._sfx_rate[peer] = now
+                if len(self._pending_sfx) < 16:
+                    self._pending_sfx.append(sfx)
+                if not self.host:
+                    for other in list(self.last):
+                        if other != peer:
+                            self.send(other, False, sfx=sfx)
             return
 
         if peer in self.modern:
@@ -2410,6 +2793,15 @@ class Session:
         if not view or peer not in view["players"]:
             return
         chunk = msg.get("chunk")
+        if chunk is not None:
+            if not (isinstance(chunk, dict) and all(valid_counter(chunk.get(k)) for k in ("id", "index", "total"))
+                    and chunk["index"] < chunk["total"] <= (MAX_OBJECTS + WORLD_BATCH - 1) // WORLD_BATCH):
+                self._request_repair(time.monotonic(), "bad_chunk")
+                return
+            if chunk["index"] and (not self._rx_chunk or self._rx_chunk["id"] != chunk["id"]
+                    or self._rx_chunk["epoch"] != view["epoch"] or self._rx_chunk["total"] != chunk["total"]):
+                self._request_repair(time.monotonic(), "missing_start")
+                return
         is_chunk_start = isinstance(chunk, dict) and chunk.get("index") == 0
         delta = (
             self.view is not None
@@ -2419,14 +2811,25 @@ class Session:
             and not (msg.get("delta") is False)
         )
         if not delta and (msg.get("delta") is True or (self.view and view["epoch"] < self.view["epoch"])):
+            if not self.view or view["epoch"] > self.view["epoch"]:
+                self._request_repair(time.monotonic(), "missing_baseline")
             return
-        if delta:
-            view["players"] = self.view["players"]
+        if self.view and view["epoch"] == self.view["epoch"] and view["map"] == self.view["map"]:
+            # The reliable stream still carries the host's current position.
+            # Keep everyone else visible if the motion channel temporarily stalls.
+            last = self.last_motion_at.get(peer)
+            fallback = last is None or time.monotonic() - last > 0.8
+            if fallback != self._motion_fallback:
+                self._motion_fallback = fallback
+                _log(logging.INFO, "INFO", "Remote movement source=%s epoch=%d",
+                     "world" if fallback else "motion", view["epoch"],
+                     throttle_key=("remote_source", fallback), interval=5)
+            host_pose = view["players"][peer]
+            view["players"] = self.view["players"].copy()
+            if fallback:
+                view["players"][peer] = host_pose
             view["neighbor"] = self.view["neighbor"]
-        else:
-            if self.view and view["epoch"] == self.view["epoch"] and view["map"] == self.view["map"]:
-                view["players"] = self.view["players"]
-                view["neighbor"] = self.view["neighbor"]
+        if not delta:
             self.proposals.clear()
             self._rx_chunk = None
             self._hash_mismatch_streak = 0
@@ -2438,6 +2841,7 @@ class Session:
             if self._rx_chunk is None or self._rx_chunk["id"] != cid or self._rx_chunk["epoch"] != view["epoch"]:
                 self._rx_chunk = {"id": cid, "epoch": view["epoch"], "total": total, "received": set()}
             self._rx_chunk["received"].add(idx)
+            self._rx_chunk["progress_at"] = time.monotonic()
             if len(self._rx_chunk["received"]) >= total:
                 self._rx_chunk = None
 
@@ -2497,24 +2901,62 @@ class Session:
         if changed:
             self.view_revision += 1
 
+    def _read_pose_shm(self):
+        if not self.pose_shm or not self.pose_shm.active:
+            return None
+        seq, raw = self.pose_shm.read_latest()
+        if raw is None or seq <= self._pose_shm_seq:
+            return None
+        try:
+            frame = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            self._pose_shm_seq = seq
+            self._frame_fault(self.pose_shm.path, type(exc).__name__)
+            return None
+        if not isinstance(frame, dict) or frame.get("token") != self.token:
+            return None
+        self._pose_shm_seq = seq
+        if not position(frame.get("p")) or not isinstance(frame.get("map"), str) or frame["map"] not in MAPS:
+            self._frame_fault(self.pose_shm.path, "pose_or_map")
+            return None
+        obs_seq = frame.get("obs_seq")
+        if obs_seq is not None and not valid_counter(obs_seq):
+            self._frame_fault(self.pose_shm.path, "sequence")
+            return None
+        if obs_seq:
+            previous = self.pose_obs_seq
+            if obs_seq <= previous:
+                return None
+            if previous and obs_seq > previous + 1:
+                self.ipc_drops += obs_seq - previous - 1
+            self.pose_obs_seq = obs_seq
+        self._frame_errors.pop(self.pose_shm.path, None)
+        self.last_pose_at = time.monotonic()
+        self._pose_shm_active = True
+        return frame
+
     def receive_motion(self, peer, data, now):
         if peer not in self.modern or peer not in self.last:
-            return
+            return False
         decoded = decode_motion(data, self.token if self.host else self.accepted.get(peer))
         if not decoded or not self.view:
-            return
+            return False
         seq, epoch, players, neighbor = decoded
         if seq <= self.motion_seqs.get(peer, 0) or epoch != self.view["epoch"]:
-            return
+            return False
         if self.host:
             if peer != self.host or peer not in players:
-                return
+                return False
             self.view["players"], self.view["neighbor"] = players, neighbor
         else:
             if players.keys() != {peer} or neighbor is not None:
-                return
+                return False
             existing = self.world.players.get(peer, {})
             new_p = dict(players[peer])
+            if peer not in self.pump_peers:
+                new_p.pop("pump", None)
+            if peer not in self.skin_peers or (new_p.get("skin") == 7 and peer not in self.rattical_peers):
+                new_p.pop("skin", None)
             if existing.get("underwater"):
                 new_p["underwater"] = True
             if (peer not in self.emote_peers or new_p.get("underwater") or peer in self.world.impacts
@@ -2523,8 +2965,14 @@ class Session:
             self.world.players[peer] = new_p
             if not new_p["cut"] and is_safe_pose(new_p["p"], new_p.get("underwater", False)):
                 self.world.last_safe_pose[peer] = new_p["p"]
+        if self.host and self._motion_fallback:
+            self._motion_fallback = False
+            _log(logging.INFO, "INFO", "Motion stream recovered seq=%d epoch=%d", seq, epoch,
+                 throttle_key=("motion_ok",), interval=5)
+        self.last_motion_at[peer] = now
         self.last[peer], self.motion_seqs[peer] = now, seq
         self.measure(peer, "motion_rx", len(data))
+        return True
 
     def send_world(self, peer, now):
         epoch = self.world.epoch
@@ -2594,8 +3042,7 @@ class Session:
 
         if not full and plan is None and not batch and not acks and meta == previous[1] and now < previous[2]:
             return
-        state = self.io.connection_state(peer) if hasattr(self.io, "connection_state") else None
-        if state is not None and state.queued_bytes >= WORLD_QUEUE_LIMIT:
+        if self._backlogged(peer, now):
             if acks:
                 # Put ACKs back if queued_bytes throttled this tick
                 self.world.pending_acks.setdefault(peer, []).extend(acks)
@@ -2655,6 +3102,20 @@ class Session:
             self._sent_intent_ids.clear()
         return intents
 
+    def _backlogged(self, peer, now):
+        state = self.io.connection_state(peer) if hasattr(self.io, "connection_state") else None
+        if state is not None and state.queued_bytes >= WORLD_QUEUE_LIMIT:
+            since = self._queue_since.setdefault(peer, now)
+            _log(logging.WARNING, "WARN", "World queue stalled peer=%s bytes=%d elapsed_s=%.2f",
+                 self._actor_label(peer), state.queued_bytes, now - since,
+                 throttle_key=("queue", peer), interval=5)
+            return True
+        since = self._queue_since.pop(peer, None)
+        if since is not None:
+            _log(logging.INFO, "INFO", "World queue drained peer=%s elapsed_s=%.2f",
+                 self._actor_label(peer), now - since, throttle_key=("drained", peer), interval=5)
+        return False
+
     def send_guest_world(self, now):
         frame = self.frame
         if self.view and frame.get("map") == self.view["map"] and frame.get("epoch") == self.view["epoch"]:
@@ -2670,8 +3131,7 @@ class Session:
                     if len(batch) == WORLD_BATCH:
                         break
                 if batch or intents or (isinstance(held, str) and selection != self.sent_held):
-                    state = self.io.connection_state(self.host) if hasattr(self.io, "connection_state") else None
-                    if state is not None and state.queued_bytes >= WORLD_QUEUE_LIMIT:
+                    if self._backlogged(self.host, now):
                         if intents:
                             self._queued_intents = intents + self._queued_intents
                         return
@@ -2712,20 +3172,43 @@ class Session:
         if now >= self.next_guest_world and self.send(self.host, True, changes={}, **self._ping_fields(self.host, now)):
             self.next_guest_world = now + 2
 
-    def tick_motion(self, now):
-        new_frame = self.read_local(self.pose_source, 4096)
-        if new_frame is not None:
-            self.pose_frame = new_frame
+    def _fresh_pose(self, name, epoch, now):
+        p = self.pose_frame
+        return bool(p and p.get("map") == name and p.get("epoch") == epoch
+                    and position(p.get("p"))
+                    and (self.last_pose_at is None or now - self.last_pose_at <= 0.8))
+
+    def _request_repair(self, now, reason):
+        if self._last_resync_at is not None and now - self._last_resync_at < 2:
+            return
+        self._last_resync_at = now
+        epoch = self.view["epoch"] if self.view else 0
+        sent = self.send(self.host, True, resync=True, epoch=epoch)
+        self._sync_log("snapshot_repair", epoch=epoch, rev=self.view_revision,
+                       outcome="requested" if sent else "send_failed", extra={"reason": reason})
+
+    def _send_local_motion(self, now):
         if not self.view:
             return
         epoch, name = self.view["epoch"], self.view["map"]
         if not name:
             return
-        local = self.pose_frame if self.pose_frame and self.pose_frame.get("map") == name else self.frame
+        use_pose = self._fresh_pose(name, epoch, now)
+        fallback = not use_pose and self.pose_frame is not None
+        if fallback != self._pose_fallback:
+            self._pose_fallback = fallback
+            _log(logging.INFO, "INFO", "Motion source=%s map=%s epoch=%d pose_seq=%d world_seq=%d",
+                 "world" if fallback else "pose", name, epoch, self.pose_obs_seq, self.ack_seq,
+                 throttle_key=("motion_source", fallback), interval=5)
+        local = self.pose_frame if use_pose else self.frame
         if local.get("map") == name and position(local.get("p")) and (
                 not self.host or local.get("epoch") == epoch):
             p = pose(local["p"])
             player = dict(p=p, cut=local.get("cut") is True)
+            if local.get("pump") is True:
+                player["pump"] = True
+            if skin_id(local.get("skin")):
+                player["skin"] = local["skin"]
             if local.get("underwater") is True:
                 player["underwater"] = True
             elif not player["cut"] and emote_id(local.get("emote")):
@@ -2735,39 +3218,71 @@ class Session:
                 n = local.get("neighbor")
                 self.world.neighbor = pose(n) if not player["cut"] and position(n) else None
                 self.view["neighbor"] = self.world.neighbor
+            self._last_motion_tx_at = now
             if self.modern:
                 self.motion_seq += 1
                 motions = {self.io.me: player} if self.host else self.world.players
                 packets = {}
                 for peer in self.modern:
-                    enabled = peer in self.emote_peers
+                    enabled = (peer in self.emote_peers, peer in self.skin_peers, peer in self.pump_peers,
+                               peer in self.rattical_peers)
                     if enabled not in packets:
                         packets[enabled] = encode_motion(self.token, self.motion_seq, epoch, motions,
-                            None if self.host else self.world.neighbor, emotes=enabled)
+                            None if self.host else self.world.neighbor, emotes=enabled[0], skins=enabled[1],
+                            pumps=enabled[2], rattical=enabled[3])
                     packet = packets[enabled]
                     wire = packet if self.host else bytes.fromhex(self.accepted[peer]) + packet[8:]
                     if self.io.send_motion(peer, wire) is not False:
                         self.measure(peer, "motion_tx", len(packet))
 
+    def _publish_motion(self, now, force_file=False):
+        if not self.view:
+            return
+        epoch, name = self.view["epoch"], self.view["map"]
+        if not name:
+            return
         neighbor = self.view["neighbor"]
         roster = self.view["players"] if self.host else self.world.players
-        players = [(who, pl["p"], pl["cut"], emote_id(pl.get("emote")))
+        players = [(who, pl["p"], pl["cut"], emote_id(pl.get("emote")), skin_id(pl.get("skin")), pl.get("pump") is True)
                    for who, pl in roster.items() if who != self.io.me]
         if neighbor is not None and self.host:
-            players.append(("0", neighbor, False, 0))
+            players.append(("0", neighbor, False, 0, 0, False))
         # A heartbeat also lets Lua distinguish an idle snapshot from a stopped bridge.
         motion_view = name, epoch, players
-        if motion_view != self.last_motion_view or now >= self.next_motion_heartbeat:
+        if motion_view != self.last_motion_view or now >= self.next_motion_heartbeat or force_file:
             self.motion_generation += 1
-            rows = [f"{self.token} {name} {epoch} {self.motion_generation}"]
+            # A local generation tracks file updates. The host sequence preserves
+            # packet spacing when a guest reads multiple updates in one tick.
+            source_seq = self.motion_seqs.get(self.host) if self.host else None
+            timing = f" {source_seq}" if source_seq else ""
+            rows = [f"{self.token} {name} {epoch} {self.motion_generation}{timing}"]
             rows.extend("%s %.1f %.1f %.1f %.1f %d" % (who, p["x"], p["y"], p["z"], p["a"], cut)
-                        + (f" {emote}" if emote else "") for who, p, cut, emote in players)
-            if self.publish(self.pose_output, "\n".join(rows) + "\n"):
+                        + (f" 0 {skin} P" if pump and not cut and not emote else
+                           f" {emote} {skin}" if skin else f" {emote}" if emote else "")
+                        for who, p, cut, emote, skin, pump in players)
+            text = "\n".join(rows) + "\n"
+            shm_ok = False
+            if self.motion_shm and self.motion_shm.active:
+                shm_ok = self.motion_shm.write_slot(self.motion_generation, text.encode("utf-8"))
+            need_file = force_file or not shm_ok or self._custom_write or not self._pose_shm_active
+            file_ok = self.publish(self.pose_output, text) if need_file else True
+            if file_ok if need_file else shm_ok:
                 self.last_motion_view = motion_view
                 self.next_motion_heartbeat = now + 0.1
 
+    def tick_motion(self, now):
+        if not self._pose_shm_active or self.last_pose_at is None or now - self.last_pose_at > 0.5:
+            new_frame = self.read_local(self.pose_source, 4096)
+            if new_frame is not None:
+                self.pose_frame = new_frame
+        if not self._pose_shm_active or now - self._last_motion_tx_at >= MOTION_INTERVAL:
+            self._send_local_motion(now)
+        self._publish_motion(now)
+
     def tick(self):
         now = time.monotonic()
+        self._max_gap = max(self._max_gap, now - self._last_tick)
+        self._last_tick = now
         if self.host and self.admit is not None and not self.admit(self.host):
             _log(logging.ERROR, "ERROR", "Host authorization ended")
             self.disconnect_reason = "admit_revoked"
@@ -2783,12 +3298,24 @@ class Session:
         for peer, data in self.io.receive():
             if self.password_gate and self.password_gate.process(peer, data, now):
                 continue
-            self.receive(peer, decode(data), now, len(data))
+            try:
+                self.receive(peer, decode(data), now, len(data))
+            except (TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+                _log(logging.WARNING, "WARN", "Malformed world packet dropped peer=%s bytes=%d error=%s",
+                     self._actor_label(peer), len(data), type(exc).__name__, throttle_key=("bad_world", peer))
+        motion_rx_count = 0
         if self.split_supported:
             for peer, data in self.io.receive_motion():
                 if (self.admit is None or self.admit(peer)) and (
                         not self.password_gate or self.password_gate.authenticated(peer)):
-                    self.receive_motion(peer, data, now)
+                    if self.receive_motion(peer, data, now):
+                        motion_rx_count += 1
+        shm_pose = self._read_pose_shm()
+        if shm_pose is not None:
+            self.pose_frame = shm_pose
+            self._send_local_motion(now)
+        if motion_rx_count > 0:
+            self._publish_motion(now)
         for peer, seen in list(self.last.items()):
             if now - seen > 45 or self.admit is not None and not self.admit(peer):
                 reason = "timeout" if now - seen > 45 else "admit_revoked"
@@ -2806,6 +3333,8 @@ class Session:
                 self.reset_peer(peer)
                 if self.password_gate:
                     self.password_gate.drop(peer)
+        if self.host and self._rx_chunk and now - self._rx_chunk["progress_at"] > 4:
+            self._request_repair(now, "chunk_timeout")
         if self.host and not self.view and now - self.start > 60:
             _log(logging.ERROR, "ERROR", "No host snapshot received within 60s")
             self.disconnect_reason = "timeout"
@@ -2814,7 +3343,8 @@ class Session:
                 and (not self.password_gate or self.password_gate.authenticated(self.host))):
             _log(logging.INFO, "INFO", "Sending co-op hello to host",
                  throttle_key=("send_hello", self.host), interval=6.0)
-            self.send(self.host, True, hello=self.token, motion=self.split_supported, emotes=True)
+            self.send(self.host, True, hello=self.token, motion=self.split_supported, emotes=True, skins=True,
+                      pumps=True, rattical=True)
             self.next_hello = now + 2
         if now >= self.next_send:
             self.next_send = max(now, self.next_send) + WORLD_INTERVAL
@@ -2825,8 +3355,31 @@ class Session:
             self.tick_motion(now)
         self.log_rates(now)
 
+    def _compact_replica(self, out, now):
+        # Cumulative changes since a full frame acknowledged by the game. A
+        # missed file rotation cannot lose a change. Never chain delta frames.
+        objects = out["objects"]
+        if len(objects) < 80:
+            return
+        ack = (self.pose_frame or {}).get("replica_base")
+        base = self._ipc_bases.get(ack) if valid_counter(ack) else None
+        identity = out["map"], out["epoch"]
+        if base and base[0] == identity and now - base[1] < 12:
+            versions = base[2]
+            if versions.keys() <= objects.keys():
+                changed = {k: v for k, v in objects.items() if versions.get(k) != v.get("v")}
+                if len(changed) < len(objects) * 0.4:
+                    out["objects"] = changed
+                    out["replica_base"] = ack
+                    if "authored" in out:
+                        out["authored"] = {k: out["authored"][k] for k in changed if k in out["authored"]}
+                    return
+        self._ipc_bases[out["replica_seq"]] = (identity, now, {k: v.get("v") for k, v in objects.items()})
+        if len(self._ipc_bases) > 8:
+            del self._ipc_bases[next(iter(self._ipc_bases))]
+
     def tick_world(self, now):
-        frame = self.read_local(self.source, 512000)
+        frame = self.read_local(self.source, 2000000)
         if frame is not None:
             self.frame = frame
         # Track IPC observation staleness so stale host self.frame is never silently masked
@@ -2842,8 +3395,7 @@ class Session:
                 else:
                     frame = self.frame
                     p = self.pose_frame
-                    if (p and p.get("map") == frame.get("map") and p.get("epoch") == frame.get("epoch")
-                            and position(p.get("p"))):
+                    if self._fresh_pose(frame.get("map"), frame.get("epoch"), now):
                         frame = dict(frame, p=p["p"], cut=p.get("cut") is True)
                     intents = self._collect_guest_intents(frame)
                     if intents:
@@ -2855,7 +3407,7 @@ class Session:
                 self.observed_frame = self.frame
                 old_epoch = self.world.epoch
                 self.world.observe(self.io.me, self.frame, True,
-                                   update_motion=not self.pose_frame or self.frame.get("map") != self.world.map)
+                                   update_motion=not self._fresh_pose(self.frame.get("map"), self.world.epoch, now))
                 if self.world.epoch != old_epoch:
                     self.baseline.clear()
                     self.world_sent.clear()
@@ -2918,6 +3470,7 @@ class Session:
                 out["authored"] = self.world.authored
             self.replica_generation += 1
             out["replica_seq"] = self.replica_generation
+            self._compact_replica(out, now)
             if self.publish(self.output, f"-- {self.replica_generation}\nreturn " + self.serialize(out) + "\n"):
                 self.last_replica = signature
                 self.next_replica = now + 2

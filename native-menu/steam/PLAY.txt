@@ -7,6 +7,18 @@ item ownership and map changes. Use a disposable save. Cutscenes, puzzles,
 Neighbor catches and checkout can diverge. This build can still crash.
 Back up your saves before testing. Play only with people you trust.
 
+WARDROBE
+Press N during play. Use Up or Down to choose a skin, then Enter to wear
+it. Select Default to restore the normal player. N closes without changing.
+F5 switches the camera so you can see your outfit. Both players need the
+wardrobe update to see each other's selection.
+
+PUMP SHOTGUN
+Ctrl+Shift+P equips or stows the pump. Click or hold the left mouse button
+to fire. Press R to reload early. The five-shell magazine refills when
+empty. A hit on another player requests a respawn and drops carried items.
+Both players need this update to see the gun.
+
 PERSONAL RECOVERY
 Open Esc > Settings > Force Death > Simulate a Catch. Pressing F6 in
 pause Settings requests the same recovery immediately. Wait for cutscenes

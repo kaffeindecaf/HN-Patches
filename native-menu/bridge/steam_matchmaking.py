@@ -196,7 +196,7 @@ class SteamMatchmaking:
         owner = str(self.get_owner(lobby)) if joined else claimed
         if act not in ACTS or access not in (OPEN, PASSWORD, FRIENDS) or not steam_id(owner):
             return None
-        if claimed != owner:
+        if claimed != owner or data(b"kp_closed") == b"1":
             return None
         return {"id": str(lobby), "host": owner, "access": access, "act": act,
                 "name": display_text(data(b"kp_title").decode("utf-8", "replace")) or "Kaffeins Co-op",
@@ -226,6 +226,8 @@ class SteamMatchmaking:
                  self.lobby, self.owner, self.owner == self.me)
             if self.owner == self.me:
                 self.set_joinable(self.lobby, False)
+                # Guests waiting in the lobby have no game channel for goodbye.
+                self.set_data(self.lobby, b"kp_closed", b"1")
             self.leave(self.lobby)
         self.lobby, self.owner, self.host_info = 0, "", None
 
